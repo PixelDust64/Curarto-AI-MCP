@@ -123,6 +123,12 @@ See [docs/API_AND_HEADLESS_AGENTS.md](docs/API_AND_HEADLESS_AGENTS.md) and [CURA
 
 ---
 
+## License
+
+Released under the [MIT License](LICENSE).
+
+---
+
 ## Roadmap
 
 - **Phase 0 & 1 (Completed):** Adaptive hardware detection, isolated workspace layout, resumable job scheduler, social & booru scraping (`gallery-dl` + 9 native JSON adapters), link segmentation, cookie manager with rotation, anti-blocking & alerts, auto-updater, bilingual web UI (`EN` / `PT-BR`).

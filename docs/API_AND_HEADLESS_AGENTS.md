@@ -281,7 +281,7 @@ Creates and enqueues a persistent collection job.
 - `GET /api/models/callable` — Lists all 15 callable vision models & VLM runner entries with `script_exists`, `weights_ready`, and `ready`.
 - `POST /api/models/selftest` — Runs automated model verification (`{"mode": "check" | "infer", "model_ids": [...], "device": "auto"}`).
 - `POST /api/models/{model_id}/invoke` — Invokes any callable vision model on `{"asset_id": 123}` or `{"path": "/abs/or/rel/path.png", "device": "auto"}` and returns structured JSON predictions + `latency_ms`.
-- `POST /api/providers/{provider_id}/infer` — VLM Provider Router: runs vision/text prompt inference on a configured VLM provider (`provider_id="auto"` prefers local/LAN providers like LM Studio before cloud providers like BeaverAI; users should select/order their preferred fallback models via `GET /api/providers` and `model_override` according to availability).
+- `POST /api/providers/{provider_id}/infer` — VLM Provider Router: runs vision/text prompt inference on a configured VLM provider (`provider_id="auto"` prefers local/LAN providers before cloud providers; users should select/order their preferred fallback models via `GET /api/providers` and `model_override` according to availability).
 - `GET /api/aliases`, `POST /api/aliases`, `GET /api/aliases/suggestions` — Virtual artist alias tree management across platforms and split subfolders.
 - `POST /api/subsets/random-split` — Balanced N-way random dataset partition preserving single-artist provenance.
 - `POST /api/watermark/preview` / `GET /api/watermark/list` — Non-destructive `YOLO11x + LaMa (512x512 patch)` watermark detection and removal QA previews.
