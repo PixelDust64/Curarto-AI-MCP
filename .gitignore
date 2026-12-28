@@ -1,0 +1,66 @@
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+
+# Secrets, tokens & cookies (NEVER commit)
+.env
+.env.*
+!.env.example
+*.cookies.txt
+*cookies*.txt
+*cookies*.json
+tests/.x_cookies.txt
+secrets/
+*.pem
+*.key
+
+# Local workspace data, datasets, models, DB, captures & Wine prefix
+workspace/
+*.db
+*.db-wal
+*.db-shm
+*.db.bak*
+*.sqlite
+*.sqlite3
+
+# Large ML weights if ever placed outside workspace/
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.bin
+*.ckpt
+*.gguf
+
+# Exception: tiny bundled Pre-Fly trained classification heads (~1.9 MB total)
+# so Pre-Fly and domain-classifier work out-of-the-box on a fresh clone
+!backend/curator/bundled_models/
+!backend/curator/bundled_models/prefly/
+!backend/curator/bundled_models/prefly/*.pt
+
+# Frontend dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+*.log
+
+# OS / Editor / Local dumps
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.openclaude/
+*.local.json
+linkhoarder_*.csv
+*.swp
+*.swo
+*~

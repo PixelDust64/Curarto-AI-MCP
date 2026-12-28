@@ -1,0 +1,290 @@
+"""Modular Image Upscaler Service (starting with AMD FidelityFX Super Resolution 1.0 CAS).
+
+Designed as an extensible registry (`UpscalerService`) so future upscalers (e.g. Real-ESRGAN,
+SwinIR, HAT) can plug into the exact same REST (`/api/upscale`), CLI (`curator upscale`),
+and MCP (`curator_upscale_image`) interface.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageEnhance
+
+from ..config import ROOT
+from ..workspace import Workspace
+
+FSR_REPO_REL = Path("tools") / "sd-webui-fsr-integration-for-neo"
+FSR_EXE_REL = FSR_REPO_REL / "FidelityFX-CLI" / "FidelityFX_CLI.exe"
+FSR_CLI_URL = "https://github.com/GPUOpen-Effects/FidelityFX-CLI/releases/download/v1.0.3/FidelityFX-CLI-v1.0.3.zip"
+FSR_CLI_SHA256 = "d280f245730c6d163c0e072a881ed4933b32e67b9de5494650119afa9649ea11"
+
+
+def install_fsr_cli(ws: Workspace, *, url: str = FSR_CLI_URL) -> dict[str, Any]:
+    """Download and extract official FidelityFX-CLI v1.0.3 (`FidelityFX_CLI.exe`) into workspace/tools."""
+    import hashlib
+    import zipfile
+    import httpx
+
+    base = ws.p(*FSR_REPO_REL.parts)
+    cli_dir = base / "FidelityFX-CLI"
+    zip_path = base / "FidelityFX-CLI.zip"
+    base.mkdir(parents=True, exist_ok=True)
+
+    with httpx.Client(follow_redirects=True, timeout=60.0) as client:
+        resp = client.get(url)
+        resp.raise_for_status()
+        zip_path.write_bytes(resp.content)
+
+    sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+    if url == FSR_CLI_URL and sha != FSR_CLI_SHA256:
+        zip_path.unlink(missing_ok=True)
+        raise ValueError(f"Checksum mismatch for FidelityFX-CLI.zip: {sha}")
+
+    cli_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        zf.extractall(cli_dir)
+
+    rt = detect_fsr_runtime(ws)
+    return {"ok": rt["exe_exists"], "sha256": sha, **rt}
+
+
+def detect_fsr_runtime(ws: Workspace) -> dict[str, Any]:
+    """Check availability of `FidelityFX_CLI.exe` and `wine` (required on Linux)."""
+    exe_path = ws.p(*FSR_EXE_REL.parts)
+    if not exe_path.is_file():
+        alt = ROOT / "workspace" / FSR_EXE_REL
+        if alt.is_file():
+            exe_path = alt
+
+    wine_bin = shutil.which("wine") or shutil.which("wine64")
+    is_windows = os.name == "nt"
+    runtime_ready = exe_path.is_file() and (is_windows or bool(wine_bin))
+    return {
+        "engine": "fsr-1.0",
+        "exe_path": str(exe_path),
+        "exe_exists": exe_path.is_file(),
+        "wine_required": not is_windows,
+        "wine_path": wine_bin or "",
+        "wine_installed": bool(wine_bin) if not is_windows else True,
+        "ready": runtime_ready,
+    }
+
+
+def _apply_amd_cas(img_bgr: Any, sharpness: float = 0.85) -> Any:
+    """Pure NumPy/OpenCV implementation of AMD FidelityFX CAS (Contrast Adaptive Sharpening)."""
+    import cv2
+    import numpy as np
+
+    arr = img_bgr.astype(np.float32) / 255.0
+    if sharpness <= 0.0:
+        return img_bgr
+    # 4-neighbor cross filter (a=top, b=left, c=center, d=right, e=bottom)
+    pad = np.pad(arr, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    a = pad[:-2, 1:-1]
+    b = pad[1:-1, :-2]
+    c = pad[1:-1, 1:-1]
+    d = pad[1:-1, 2:]
+    e = pad[2:, 1:-1]
+
+    min_rgb = np.minimum(np.minimum(np.minimum(a, b), np.minimum(c, d)), e)
+    max_rgb = np.maximum(np.maximum(np.maximum(a, b), np.maximum(c, d)), e)
+    # Adaptive weight derived from local contrast
+    amp = np.clip(np.minimum(min_rgb, 1.0 - max_rgb) / np.maximum(max_rgb, 1e-5), 0.0, 1.0)
+    amp = np.sqrt(amp)
+    peak = -1.0 / (8.0 - 3.0 * float(max(0.0, min(1.0, sharpness))))
+    w = amp * peak
+    out = (c + w * (a + b + d + e)) / (1.0 + 4.0 * w)
+    out = np.clip(out, 0.0, 1.0)
+    return (out * 255.0).round().astype(np.uint8)
+
+
+class UpscalerService:
+    def __init__(self, ws: Workspace):
+        self.ws = ws
+
+    def list_engines(self) -> list[dict[str, Any]]:
+        fsr = detect_fsr_runtime(self.ws)
+        return [
+            {
+                "id": "fsr-cas-cpu",
+                "name": "AMD FidelityFX CAS + Lanczos4 (Native Cross-Platform)",
+                "scales": [2, 3, 4],
+                "supports_custom_size": True,
+                "supports_color_boost": True,
+                "ready": True,
+                "details": {"engine": "fsr-cas-cpu", "requires_wine": False, "requires_d3d11": False},
+            },
+            {
+                "id": "fsr-1.0",
+                "name": "AMD FidelityFX Super Resolution 1.0 CLI (Wine / D3D11)",
+                "scales": [2, 3, 4],
+                "supports_custom_size": True,
+                "supports_color_boost": True,
+                "ready": fsr["ready"],
+                "details": fsr,
+            },
+            {
+                "id": "lanczos",
+                "name": "Lanczos4 (Pillow/OpenCV Baseline)",
+                "scales": [2, 3, 4],
+                "supports_custom_size": True,
+                "supports_color_boost": False,
+                "ready": True,
+                "details": {"engine": "lanczos", "requires_wine": False},
+            },
+            {
+                "id": "bicubic",
+                "name": "Bicubic (Baseline)",
+                "scales": [2, 3, 4],
+                "supports_custom_size": True,
+                "supports_color_boost": False,
+                "ready": True,
+                "details": {"engine": "bicubic", "requires_wine": False},
+            },
+        ]
+
+    def upscale_image(
+        self,
+        image_path: Path,
+        *,
+        engine: str = "fsr-1.0",
+        scale: float | None = 2.0,
+        resize_x: int | None = None,
+        resize_y: int | None = None,
+        sharpness: float = 1.0,
+        color_boost: bool = False,
+        output_dir: Path | None = None,
+        timeout: int = 120,
+    ) -> dict[str, Any]:
+        """Run non-destructive upscaling into `output_dir` (defaults to `workspace/sandbox/upscaled/`)."""
+        if engine not in ("fsr-1.0", "fsr", "fsr-color", "fsr-cas-cpu", "lanczos", "bicubic"):
+            raise ValueError(
+                f"Unsupported upscaler engine '{engine}'. Available: ['fsr-cas-cpu', 'fsr-1.0', 'lanczos', 'bicubic']"
+            )
+
+        if engine == "fsr-color":
+            color_boost = True
+
+        src = Path(image_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"Input image not found: {src}")
+
+        out_base = output_dir or self.ws.p("sandbox", "upscaled")
+        out_base.mkdir(parents=True, exist_ok=True)
+        tag = "fsrcas" if engine == "fsr-cas-cpu" else ("fsr" if engine.startswith("fsr") else engine)
+        suffix = f"_{int(resize_x)}x{int(resize_y)}" if (resize_x and resize_y) else f"_{scale:g}x"
+        out_file = out_base / f"{src.stem}_{tag}{suffix}.png"
+
+        t0 = time.perf_counter()
+
+        # Native cross-platform path: fsr-cas-cpu, lanczos, bicubic (no Wine/D3D11 needed)
+        if engine in ("fsr-cas-cpu", "lanczos", "bicubic"):
+            import cv2
+
+            img_bgr = cv2.imread(str(src), cv2.IMREAD_COLOR)
+            if img_bgr is None:
+                raise ValueError(f"Failed to decode image: {src}")
+            orig_h, orig_w = img_bgr.shape[:2]
+            if resize_x and resize_y:
+                new_w, new_h = max(1, int(resize_x)), max(1, int(resize_y))
+            else:
+                sc = float(scale or 2.0)
+                new_w, new_h = max(1, int(round(orig_w * sc))), max(1, int(round(orig_h * sc)))
+
+            interp = cv2.INTER_CUBIC if engine == "bicubic" else cv2.INTER_LANCZOS4
+            up_bgr = cv2.resize(img_bgr, (new_w, new_h), interpolation=interp)
+            sharp = max(0.0, min(1.0, float(sharpness)))
+            if engine == "fsr-cas-cpu":
+                up_bgr = _apply_amd_cas(up_bgr, sharpness=sharp)
+
+            final_img = Image.fromarray(cv2.cvtColor(up_bgr, cv2.COLOR_BGR2RGB))
+            if color_boost:
+                final_img = ImageEnhance.Color(final_img).enhance(1.05)
+                final_img = ImageEnhance.Contrast(final_img).enhance(1.02)
+            final_img.save(out_file, format="PNG")
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {
+                "ok": True,
+                "engine": engine,
+                "input_path": str(src),
+                "output_path": str(out_file),
+                "orig_size": [orig_w, orig_h],
+                "new_size": [new_w, new_h],
+                "scale": scale if not (resize_x and resize_y) else None,
+                "sharpness": sharp,
+                "color_boost": bool(color_boost),
+                "latency_ms": latency_ms,
+            }
+
+        rt = detect_fsr_runtime(self.ws)
+        if not rt["exe_exists"]:
+            raise FileNotFoundError(
+                f"FidelityFX_CLI.exe not found at {rt['exe_path']}. "
+                "Ensure sd-webui-fsr-integration-for-neo and FidelityFX-CLI v1.0.3 are installed."
+            )
+        if rt["wine_required"] and not rt["wine_installed"]:
+            raise RuntimeError(
+                "Wine is required to run FidelityFX_CLI.exe on Linux, but 'wine' was not found in PATH. "
+                "Install Wine on Rocky Linux or use engine='fsr-cas-cpu'."
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            tmp_in = td_path / "in.png"
+            tmp_out = td_path / "out.png"
+            with Image.open(src) as im:
+                orig_w, orig_h = im.size
+                im.convert("RGB").save(tmp_in, format="PNG")
+
+            sharp = max(0.0, min(1.0, float(sharpness)))
+            if resize_x and resize_y:
+                scale_args = ["-Scale", str(int(resize_x)), str(int(resize_y))]
+            else:
+                sc = float(scale or 2.0)
+                scale_args = ["-Scale", f"{sc:g}x", f"{sc:g}x"]
+
+            cmd = [rt["exe_path"], *scale_args, "-Mode", "CAS", "-Sharpness", f"{sharp:.2f}", str(tmp_in), str(tmp_out)]
+            env = os.environ.copy()
+            if rt["wine_required"]:
+                cmd = [rt["wine_path"], *cmd]
+                if not env.get("WINEPREFIX"):
+                    wprefix = self.ws.p("tools", "wineprefix")
+                    wprefix.mkdir(parents=True, exist_ok=True)
+                    env["WINEPREFIX"] = str(wprefix)
+                env.setdefault("WINEDEBUG", "-all")
+
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+            if proc.returncode != 0 or not tmp_out.is_file():
+                err = (proc.stderr or proc.stdout or "FidelityFX_CLI failed").strip()[-400:]
+                raise RuntimeError(f"FSR execution failed (code={proc.returncode}): {err}")
+
+            with Image.open(tmp_out) as up_im:
+                final_img = up_im.convert("RGB")
+                final_img.load()
+
+            if color_boost:
+                final_img = ImageEnhance.Color(final_img).enhance(1.05)
+                final_img = ImageEnhance.Contrast(final_img).enhance(1.02)
+
+            new_w, new_h = final_img.size
+            final_img.save(out_file, format="PNG")
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        return {
+            "ok": True,
+            "engine": "fsr-1.0",
+            "input_path": str(src),
+            "output_path": str(out_file),
+            "orig_size": [orig_w, orig_h],
+            "new_size": [new_w, new_h],
+            "scale": scale if not (resize_x and resize_y) else None,
+            "sharpness": sharp,
+            "color_boost": bool(color_boost),
+            "latency_ms": latency_ms,
+        }

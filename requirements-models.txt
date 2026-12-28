@@ -1,0 +1,12 @@
+# Dependências de modelos (fases 3+). onnxruntime é tratado por scripts/repair_onnxruntime.py
+# (onnxruntime-gpu com NVIDIA, onnxruntime CPU sem GPU — nunca os dois juntos).
+transformers>=4.57
+huggingface_hub>=0.23
+accelerate>=0.30
+timm>=1.0
+safetensors>=0.4
+einops>=0.7
+open_clip_torch>=2.24
+faiss-cpu>=1.8
+imagehash>=4.3
+ultralytics>=8.3

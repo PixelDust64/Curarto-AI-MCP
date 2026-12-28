@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "curator"
+version = "1.1.1"
+description = "Local-first dataset scraping, segmentation, and curation platform"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.110",
+  "uvicorn[standard]>=0.27",
+  "pydantic>=2.6",
+  "python-multipart>=0.0.9",
+  "orjson>=3.10",
+  "httpx>=0.27",
+  "PyYAML>=6.0",
+  "pillow>=10.0",
+  "numpy>=1.26",
+]
+
+[project.scripts]
+curator = "curator.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["backend"]
+include = ["curator*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["backend", "scripts"]
