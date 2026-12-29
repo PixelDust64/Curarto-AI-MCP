@@ -6,11 +6,12 @@ import importlib.util
 import shutil
 import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -23,6 +24,15 @@ from .analytics import compute_coverage
 from .collect.classifier import classify_many, extract_raw_urls
 from .collect.credentials import CredentialManager
 from .collect.platforms import BOORU_SOURCES, PlatformRegistry
+from .concurrency import (
+    BackendUnavailableError,
+    BackpressureError,
+    ConcurrencyManager,
+    PRIORITY_INTERACTIVE,
+    PRIORITY_NORMAL,
+    ResourceBudgetError,
+    get_resource_profile,
+)
 from .config import ROOT, Settings
 from .db import Database, jdump, jload, now_iso
 from .events import EventBus
@@ -35,6 +45,7 @@ from .pipeline import PipelineManager
 from .prefly import PreFlyManager
 from .prefly_trainer import PreFlyLabManager
 from .updater import ToolUpdater
+from .vision.classical_ml import ClassicalMLService, collect_image_files
 from .vision.decision_engine import MultimodalDecisionService
 from .vision.eval_clusters import EvalGroundTruthManager
 from .vision.lineage_and_review import LineageAndReviewService
@@ -329,6 +340,41 @@ class UpscaleBody(BaseModel):
     output_dir: str = ""
 
 
+class ClassicalTrainBody(BaseModel):
+    dataset_dir: str | None = None
+    samples: list[dict[str, Any]] | None = None
+    paths: list[str] | None = None
+    n_estimators: int = 200
+    max_depth: int | None = 16
+    n_neighbors: int = 5
+    metric: str = "cosine"
+    contamination: float = 0.05
+    max_per_class: int = 500
+
+
+class ClassicalPredictBody(BaseModel):
+    asset_ids: list[int] | None = None
+    paths: list[str] | None = None
+    limit: int = Field(default=200, ge=1, le=2000)
+    backend: str | None = None  # None (auto GPU-preferred) | "gpu" | "cpu"
+    device: str = "cuda:0"
+
+
+class ConcurrencyConfigPatchBody(BaseModel):
+    cpu_workers: int | None = Field(default=None, ge=1, le=64)
+    gpu_preferred: bool | None = None
+    ram_reserve_mb: int | None = Field(default=None, ge=64, le=65536)
+
+
+class ClassicalPhashBody(BaseModel):
+    asset_ids: list[int] | None = None
+    paths: list[str] | None = None
+    hash_size: int = Field(default=8, ge=4, le=16)
+    hamming_threshold: int = Field(default=8, ge=0, le=64)
+    cluster_duplicates: bool = True
+    limit: int = Field(default=500, ge=1, le=5000)
+
+
 class MetagroupQueryBody(BaseModel):
     preset_id: str | None = None
     preset_ids: list[str] | None = None
@@ -430,6 +476,7 @@ class Container:
         self.ws.ensure()
         self.db = Database(self.settings.db_path)
         self.bus = EventBus()
+        self.concurrency = ConcurrencyManager(self.ws, self.db, self.bus, settings=self.settings)
         self.alerts = Alerts(self.db, self.bus)
         self.platforms = PlatformRegistry(self.ws.p("config"))
         self.credentials = CredentialManager(self.ws, self.db, self.platforms)
@@ -439,8 +486,8 @@ class Container:
         self.updater = ToolUpdater(self.settings, self.db, self.bus, self.alerts)
         self.models = ModelCatalogManager(self.ws)
         self.providers = ExternalProviderManager(self.ws)
-        self.model_runner = VisionModelRunner(self.ws, self.db, self.providers)
-        self.vram_pool = ResidentVisionPool(self.ws)
+        self.model_runner = VisionModelRunner(self.ws, self.db, self.providers, concurrency=self.concurrency)
+        self.vram_pool = ResidentVisionPool(self.ws, concurrency=self.concurrency)
         self.regions = RegionAnalyzer(self.ws, self.model_runner)
         self.eval_gt = EvalGroundTruthManager(self.ws, self.db, self.aliases)
         self.multimodal = MultimodalDecisionService(
@@ -453,7 +500,8 @@ class Container:
         )
         self.lineage = LineageAndReviewService(self.ws, self.db)
         self.upscaler = UpscalerService(self.ws)
-        self.prefly = PreFlyManager(self.ws, self.db, self.bus, self.settings)
+        self.classical_ml = ClassicalMLService(self.ws, concurrency=self.concurrency)
+        self.prefly = PreFlyManager(self.ws, self.db, self.bus, self.settings, concurrency=self.concurrency)
         self.prefly_lab = PreFlyLabManager(self.ws, self.bus, self.providers, self.settings)
         self.watermark_qa = WatermarkQAManager(self.ws, self.db)
         self.metagroups = MetagroupService(
@@ -497,10 +545,12 @@ def create_app(workspace_path: Path | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        ctx.concurrency.start()
         ctx.jobs.start()
         ctx.updater.start_background_check()
         yield
         ctx.jobs.stop()
+        ctx.concurrency.stop()
 
     app = FastAPI(
         title="curator API",
@@ -984,6 +1034,8 @@ def create_app(workspace_path: Path | None = None) -> FastAPI:
         return {"ok": True}
 
     # ---- Biblioteca de Assets e Subsets ------------------------------------
+    top_authors_cache: dict[str, Any] = {"ts": 0.0, "key": None, "authors": []}
+
     @app.get("/api/assets")
     def list_assets(
         platform: str | None = None,
@@ -994,6 +1046,7 @@ def create_app(workspace_path: Path | None = None) -> FastAPI:
         res_threshold: int = Query(default=256, ge=1, le=32768),
         limit: int = Query(default=60, ge=1, le=240),
         offset: int = Query(default=0, ge=0),
+        include_authors: bool = Query(default=True),
     ) -> dict[str, Any]:
         base_wheres = ["a.status = 'active'"]
         base_params: list[Any] = []
@@ -1068,36 +1121,50 @@ def create_app(workspace_path: Path | None = None) -> FastAPI:
             r["display_author"] = canon or raw_a
             r["alias_tree"] = canon
 
-        raw_authors = ctx.db.query(
-            "SELECT a_o.platform, a_o.author, a_o.asset_id "
-            "FROM asset_origins a_o JOIN assets a ON a.id = a_o.asset_id "
-            "WHERE a.status = 'active' AND a_o.author IS NOT NULL"
-        )
-        grouped: dict[str, dict[str, Any]] = {}
-        for ar in raw_authors:
-            raw_a = str(ar["author"])
-            plat = str(ar["platform"])
-            disp = amap.get((plat, raw_a)) or amap.get(("*", raw_a)) or raw_a
-            entry = grouped.setdefault(
-                disp,
-                {"author": disp, "platform": plat, "platforms": set(), "raw_authors": set(), "asset_ids": set()},
-            )
-            entry["platforms"].add(plat)
-            entry["raw_authors"].add(raw_a)
-            entry["asset_ids"].add(int(ar["asset_id"]))
-        authors = sorted(
-            [
-                {
-                    "author": g["author"],
-                    "platform": ", ".join(sorted(g["platforms"])),
-                    "count": len(g["asset_ids"]),
-                    "alias_count": len(g["raw_authors"]),
-                }
-                for g in grouped.values()
-            ],
-            key=lambda x: x["count"],
-            reverse=True,
-        )[:80]
+        authors: list[dict[str, Any]] = []
+        if include_authors:
+            now_ts = time.monotonic()
+            cache_key = (total_row["n"] if not (platform or author or q or media_type or res_mode != "all") else None, len(amap))
+            if (
+                cache_key[0] is not None
+                and top_authors_cache["key"] == cache_key
+                and (now_ts - top_authors_cache["ts"]) < 5.0
+            ):
+                authors = top_authors_cache["authors"]
+            else:
+                raw_authors = ctx.db.query(
+                    "SELECT a_o.platform, a_o.author, COUNT(DISTINCT a_o.asset_id) AS cnt "
+                    "FROM asset_origins a_o JOIN assets a ON a.id = a_o.asset_id "
+                    "WHERE a.status = 'active' AND a_o.author IS NOT NULL "
+                    "GROUP BY a_o.platform, a_o.author"
+                )
+                grouped: dict[str, dict[str, Any]] = {}
+                for ar in raw_authors:
+                    raw_a = str(ar["author"])
+                    plat = str(ar["platform"])
+                    disp = amap.get((plat, raw_a)) or amap.get(("*", raw_a)) or raw_a
+                    entry = grouped.setdefault(
+                        disp,
+                        {"author": disp, "platforms": set(), "raw_authors": set(), "count": 0},
+                    )
+                    entry["platforms"].add(plat)
+                    entry["raw_authors"].add(raw_a)
+                    entry["count"] += int(ar["cnt"])
+                authors = sorted(
+                    [
+                        {
+                            "author": g["author"],
+                            "platform": ", ".join(sorted(g["platforms"])),
+                            "count": g["count"],
+                            "alias_count": len(g["raw_authors"]),
+                        }
+                        for g in grouped.values()
+                    ],
+                    key=lambda x: x["count"],
+                    reverse=True,
+                )[:80]
+                if cache_key[0] is not None:
+                    top_authors_cache.update({"ts": now_ts, "key": cache_key, "authors": authors})
         return {
             "total": total_row["n"],
             "low_res_count": low_res_row["n"],
@@ -1365,16 +1432,16 @@ def create_app(workspace_path: Path | None = None) -> FastAPI:
             raise HTTPException(404, "Asset not found")
         tpath = ctx.ingestor.thumb_path(row["sha256"])
         if tpath.exists():
-            return FileResponse(tpath, media_type="image/webp")
+            return FileResponse(tpath, media_type="image/webp", headers={"Cache-Control": "public, max-age=86400"})
         p = Path(row["path"])
         if p.exists() and row["media_type"] == "image":
             try:
                 ctx.ingestor._probe_and_thumb(p, "image", row["sha256"])
                 if tpath.exists():
-                    return FileResponse(tpath, media_type="image/webp")
+                    return FileResponse(tpath, media_type="image/webp", headers={"Cache-Control": "public, max-age=86400"})
             except Exception:
                 pass
-            return FileResponse(p)
+            return FileResponse(p, headers={"Cache-Control": "public, max-age=3600"})
         raise HTTPException(404, "Thumbnail unavailable")
 
     @app.get("/api/assets/{asset_id}/file")
@@ -1415,11 +1482,312 @@ def create_app(workspace_path: Path | None = None) -> FastAPI:
         return ctx.models.update_optional_tools(body.model_dump())
 
     @app.post("/api/models/fsr/install")
-    def install_fsr_binary() -> dict[str, Any]:
+    def install_fsr_binary(request: Request, async_mode: bool = Query(default=False)) -> dict[str, Any]:
+        source = request.headers.get("x-curator-source", "ui")
         try:
-            res = install_fsr_cli(ctx.ws)
-            return {"install": res, **ctx.models.get_catalog()}
+            if async_mode:
+                task, dedup = ctx.concurrency.submit(
+                    kind="fsr_install",
+                    resource_class="io",
+                    fn=lambda _tc: install_fsr_cli(ctx.ws),
+                    priority=PRIORITY_INTERACTIVE,
+                    source=source,
+                    idempotency_key="fsr_install",
+                    payload={"tool": "FidelityFX_CLI"},
+                )
+                return {"ok": True, "async": True, "deduplicated": dedup, "task": task}
+            task, res = ctx.concurrency.run_sync(
+                kind="fsr_install",
+                resource_class="io",
+                fn=lambda _tc: install_fsr_cli(ctx.ws),
+                priority=PRIORITY_INTERACTIVE,
+                source=source,
+                idempotency_key="fsr_install",
+                payload={"tool": "FidelityFX_CLI"},
+                timeout=120.0,
+            )
+            return {"install": res, "task_id": task["id"], **ctx.models.get_catalog()}
+        except BackpressureError as exc:
+            raise HTTPException(429, str(exc))
         except Exception as exc:
+            raise HTTPException(400, str(exc))
+
+    # ---- Unified Concurrency Control Plane (Tasks & GPU Leases) ------------
+    @app.get("/api/concurrency/status", tags=["agent", "concurrency"])
+    def concurrency_status() -> dict[str, Any]:
+        return ctx.concurrency.status()
+
+    @app.get("/api/concurrency/config", tags=["agent", "concurrency"])
+    def concurrency_get_config() -> dict[str, Any]:
+        return ctx.concurrency.get_config()
+
+    @app.patch("/api/concurrency/config", tags=["agent", "concurrency"])
+    def concurrency_patch_config(body: ConcurrencyConfigPatchBody) -> dict[str, Any]:
+        return ctx.concurrency.reconfigure(
+            cpu_workers=body.cpu_workers,
+            gpu_preferred=body.gpu_preferred,
+            ram_reserve_mb=body.ram_reserve_mb,
+            persist=True,
+        )
+
+    @app.get("/api/tasks", tags=["agent", "concurrency"])
+    def list_tasks(
+        status: str | None = None,
+        kind: str | None = None,
+        resource_class: str | None = None,
+        source: str | None = None,
+        limit: int = Query(default=50, ge=1, le=500),
+    ) -> dict[str, Any]:
+        items = ctx.concurrency.list_tasks(
+            status=status,
+            kind=kind,
+            resource_class=resource_class,
+            source=source,
+            limit=limit,
+        )
+        return {"total": len(items), "items": items}
+
+    @app.get("/api/tasks/{task_id}", tags=["agent", "concurrency"])
+    def get_task(task_id: str) -> dict[str, Any]:
+        task = ctx.concurrency.get_task(task_id)
+        if not task:
+            raise HTTPException(404, f"Task {task_id} not found")
+        return {"task": task}
+
+    @app.post("/api/tasks/{task_id}/cancel", tags=["agent", "concurrency"])
+    def cancel_task(task_id: str) -> dict[str, Any]:
+        task = ctx.concurrency.cancel(task_id)
+        if not task:
+            raise HTTPException(404, f"Task {task_id} not found")
+        if task.get("kind") == "prefly_scan":
+            ctx.prefly.stop_scan()
+        return {"task": task}
+
+    @app.get("/api/gpu/leases", tags=["agent", "concurrency"])
+    def list_gpu_leases(active_only: bool = Query(default=True)) -> dict[str, Any]:
+        return {"leases": ctx.concurrency.gpu.list_leases(active_only=active_only)}
+
+    # ---- Classical ML & Perceptual Hashing (CPU Pool) ----------------------
+    def _resolve_classical_paths(asset_ids: list[int] | None, paths: list[str] | None, limit: int = 500) -> list[Path]:
+        raw: list[str | Path] = []
+        for aid in asset_ids or []:
+            row = ctx.db.one("SELECT path FROM assets WHERE id=?", (int(aid),))
+            if row:
+                raw.append(str(row["path"]))
+        for p in paths or []:
+            raw.append(p)
+        files = collect_image_files(raw, limit=limit)
+        if not files:
+            raise ValueError("No valid image files resolved from asset_ids/paths.")
+        return files
+
+    @app.get("/api/classical/status", tags=["agent", "classical"])
+    def classical_status() -> dict[str, Any]:
+        return ctx.classical_ml.status()
+
+    @app.post("/api/classical/random-forest/train", tags=["agent", "classical"])
+    def classical_rf_train(body: ClassicalTrainBody, request: Request) -> dict[str, Any]:
+        source = request.headers.get("x-curator-source", "ui")
+        try:
+            _, res = ctx.concurrency.run_sync(
+                kind="classical_rf_train",
+                resource_class="cpu",
+                fn=lambda _tc: ctx.classical_ml.train_random_forest(
+                    dataset_dir=Path(body.dataset_dir) if body.dataset_dir else None,
+                    samples=body.samples,
+                    n_estimators=body.n_estimators,
+                    max_depth=body.max_depth,
+                    max_per_class=body.max_per_class,
+                ),
+                priority=PRIORITY_NORMAL,
+                source=source,
+                idempotency_key="classical_train:random-forest",
+                payload={"dataset_dir": body.dataset_dir},
+                timeout=180.0,
+            )
+            return res
+        except BackpressureError as exc:
+            raise HTTPException(429, str(exc))
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/classical/random-forest/predict", tags=["agent", "classical"])
+    def classical_rf_predict(body: ClassicalPredictBody, request: Request) -> dict[str, Any]:
+        source = request.headers.get("x-curator-source", "ui")
+        try:
+            files = _resolve_classical_paths(body.asset_ids, body.paths, limit=body.limit)
+            prof = get_resource_profile("random-forest-classifier:predict")
+            dec = ctx.concurrency.select_backend(
+                "random-forest-classifier:predict",
+                profile=prof,
+                n_items=len(files),
+                device=body.device,
+                force_backend=body.backend,
+            )
+            rc = "gpu" if dec.backend == "gpu" else "cpu"
+            _, res = ctx.concurrency.run_sync(
+                kind="classical_rf_predict",
+                resource_class=rc,
+                fn=lambda _tc: ctx.classical_ml.predict_random_forest(files, backend_decision=dec),
+                priority=PRIORITY_INTERACTIVE,
+                source=source,
+                payload={"count": len(files)},
+                profile=prof,
+                backend_decision=dec,
+                timeout=120.0,
+            )
+            return res
+        except BackpressureError as exc:
+            raise HTTPException(429, str(exc))
+        except (ResourceBudgetError, BackendUnavailableError) as exc:
+            raise HTTPException(503, str(exc))
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/classical/knn/train", tags=["agent", "classical"])
+    def classical_knn_train(body: ClassicalTrainBody, request: Request) -> dict[str, Any]:
+        source = request.headers.get("x-curator-source", "ui")
+        try:
+            _, res = ctx.concurrency.run_sync(
+                kind="classical_knn_train",
+                resource_class="cpu",
+                fn=lambda _tc: ctx.classical_ml.train_knn(
+                    dataset_dir=Path(body.dataset_dir) if body.dataset_dir else None,
+                    samples=body.samples,
+                    n_neighbors=body.n_neighbors,
+                    metric=body.metric,
+                    max_per_class=body.max_per_class,
+                ),
+                priority=PRIORITY_NORMAL,
+                source=source,
+                idempotency_key="classical_train:knn",
+                payload={"dataset_dir": body.dataset_dir},
+                timeout=180.0,
+            )
+            return res
+        except BackpressureError as exc:
+            raise HTTPException(429, str(exc))
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/classical/knn/predict", tags=["agent", "classical"])
+    def classical_knn_predict(body: ClassicalPredictBody, request: Request) -> dict[str, Any]:
+        source = request.headers.get("x-curator-source", "ui")
+        try:
+            files = _resolve_classical_paths(body.asset_ids, body.paths, limit=body.limit)
+            prof = get_resource_profile("knn-embedding-classifier:predict")
+            dec = ctx.concurrency.select_backend(
+                "knn-embedding-classifier:predict",
+                profile=prof,
+                n_items=len(files),
+                device=body.device,
+                force_backend=body.backend,
+            )
+            rc = "gpu" if dec.backend == "gpu" else "cpu"
+            _, res = ctx.concurrency.run_sync(
+                kind="classical_knn_predict",
+                resource_class=rc,
+                fn=lambda _tc: ctx.classical_ml.predict_knn(files, backend_decision=dec),
+                priority=PRIORITY_INTERACTIVE,
+                source=source,
+                payload={"count": len(files)},
+                profile=prof,
+                backend_decision=dec,
+                timeout=120.0,
+            )
+            return res
+        except BackpressureError as exc:
+            raise HTTPException(429, str(exc))
+        except (ResourceBudgetError, BackendUnavailableError) as exc:
+            raise HTTPException(503, str(exc))
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/classical/isolation-forest/train", tags=["agent", "classical"])
+    def classical_iforest_train(body: ClassicalTrainBody, request: Request) -> dict[str, Any]:
+        source = request.headers.get("x-curator-source", "ui")
+        try:
+            raw_inputs: list[str | Path] = []
+            if body.dataset_dir:
+                raw_inputs.append(body.dataset_dir)
+            if body.paths:
+                raw_inputs.extend(body.paths)
+            files = collect_image_files(raw_inputs, limit=max(50, body.max_per_class * 4))
+            _, res = ctx.concurrency.run_sync(
+                kind="classical_iforest_train",
+                resource_class="cpu",
+                fn=lambda _tc: ctx.classical_ml.train_isolation_forest(
+                    image_paths=files,
+                    contamination=body.contamination,
+                    n_estimators=body.n_estimators,
+                ),
+                priority=PRIORITY_NORMAL,
+                source=source,
+                idempotency_key="classical_train:isolation-forest",
+                payload={"count": len(files)},
+                timeout=180.0,
+            )
+            return res
+        except BackpressureError as exc:
+            raise HTTPException(429, str(exc))
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/classical/isolation-forest/predict", tags=["agent", "classical"])
+    def classical_iforest_predict(body: ClassicalPredictBody, request: Request) -> dict[str, Any]:
+        source = request.headers.get("x-curator-source", "ui")
+        try:
+            files = _resolve_classical_paths(body.asset_ids, body.paths, limit=body.limit)
+            prof = get_resource_profile("isolation-forest-anomaly:predict")
+            dec = ctx.concurrency.select_backend(
+                "isolation-forest-anomaly:predict",
+                profile=prof,
+                n_items=len(files),
+                device=body.device,
+                force_backend=body.backend,
+            )
+            _, res = ctx.concurrency.run_sync(
+                kind="classical_iforest_predict",
+                resource_class="cpu",
+                fn=lambda _tc: ctx.classical_ml.predict_isolation_forest(files, backend_decision=dec),
+                priority=PRIORITY_INTERACTIVE,
+                source=source,
+                payload={"count": len(files)},
+                profile=prof,
+                backend_decision=dec,
+                timeout=120.0,
+            )
+            return res
+        except BackpressureError as exc:
+            raise HTTPException(429, str(exc))
+        except (ResourceBudgetError, BackendUnavailableError) as exc:
+            raise HTTPException(503, str(exc))
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.post("/api/classical/phash", tags=["agent", "classical"])
+    def classical_phash(body: ClassicalPhashBody, request: Request) -> dict[str, Any]:
+        source = request.headers.get("x-curator-source", "ui")
+        try:
+            files = _resolve_classical_paths(body.asset_ids, body.paths, limit=body.limit)
+            _, res = ctx.concurrency.run_sync(
+                kind="classical_phash",
+                resource_class="cpu",
+                fn=lambda _tc: ctx.classical_ml.compute_phash(
+                    files,
+                    hash_size=body.hash_size,
+                    hamming_threshold=body.hamming_threshold,
+                    cluster_duplicates=body.cluster_duplicates,
+                ),
+                priority=PRIORITY_INTERACTIVE,
+                source=source,
+                payload={"count": len(files)},
+                timeout=120.0,
+            )
+            return res
+        except BackpressureError as exc:
+            raise HTTPException(429, str(exc))
+        except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(400, str(exc))
 
     # ---- External Models & Providers (Standalone Config / Testing) ---------
@@ -1931,20 +2299,33 @@ def create_app(workspace_path: Path | None = None) -> FastAPI:
         return {"engines": ctx.upscaler.list_engines()}
 
     @app.post("/api/upscale", tags=["agent", "upscale"])
-    def upscale_run(body: UpscaleBody) -> dict[str, Any]:
+    def upscale_run(body: UpscaleBody, request: Request) -> dict[str, Any]:
+        source = request.headers.get("x-curator-source", "ui")
+        rc = "external" if body.engine == "fsr-1.0" else "cpu"
         try:
             target = ctx.model_runner.resolve_target_path(asset_id=body.asset_id, path=body.path)
             out_dir = Path(body.output_dir).expanduser() if body.output_dir else None
-            return ctx.upscaler.upscale_image(
-                target,
-                engine=body.engine,
-                scale=body.scale,
-                resize_x=body.resize_x,
-                resize_y=body.resize_y,
-                sharpness=body.sharpness,
-                color_boost=body.color_boost,
-                output_dir=out_dir,
+            _, res = ctx.concurrency.run_sync(
+                kind="upscale_image",
+                resource_class=rc,
+                fn=lambda _tc: ctx.upscaler.upscale_image(
+                    target,
+                    engine=body.engine,
+                    scale=body.scale,
+                    resize_x=body.resize_x,
+                    resize_y=body.resize_y,
+                    sharpness=body.sharpness,
+                    color_boost=body.color_boost,
+                    output_dir=out_dir,
+                ),
+                priority=PRIORITY_INTERACTIVE,
+                source=source,
+                payload={"engine": body.engine, "target": str(target)},
+                timeout=130.0,
             )
+            return res
+        except BackpressureError as exc:
+            raise HTTPException(429, str(exc))
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(400, str(exc))
         except RuntimeError as exc:
@@ -2076,16 +2457,25 @@ def create_app(workspace_path: Path | None = None) -> FastAPI:
             new_w = int(round(w * scale))
 
         out_dir = ctx.ws.p("sandbox", "upscale_qa")
+        rc = "external" if body.engine == "fsr-1.0" else "cpu"
         try:
-            res = ctx.upscaler.upscale_image(
-                src,
-                engine=body.engine,
-                scale=None,
-                resize_x=new_w,
-                resize_y=new_h,
-                sharpness=body.sharpness,
-                color_boost=body.color_boost,
-                output_dir=out_dir,
+            _, res = ctx.concurrency.run_sync(
+                kind="sandbox_upscale_preview",
+                resource_class=rc,
+                fn=lambda _tc: ctx.upscaler.upscale_image(
+                    src,
+                    engine=body.engine,
+                    scale=None,
+                    resize_x=new_w,
+                    resize_y=new_h,
+                    sharpness=body.sharpness,
+                    color_boost=body.color_boost,
+                    output_dir=out_dir,
+                ),
+                priority=PRIORITY_INTERACTIVE,
+                source="ui",
+                payload={"asset_id": int(body.asset_id), "engine": body.engine},
+                timeout=130.0,
             )
             out_name = Path(res["output_path"]).name
             return {
@@ -2094,6 +2484,8 @@ def create_app(workspace_path: Path | None = None) -> FastAPI:
                 "orig_url": f"/api/assets/{body.asset_id}/file",
                 "upscaled_url": f"/api/sandbox/file/{out_name}",
             }
+        except BackpressureError as exc:
+            raise HTTPException(429, str(exc))
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(400, str(exc))
         except RuntimeError as exc:

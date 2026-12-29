@@ -43,6 +43,11 @@ DEFAULTS: dict[str, Any] = {
         "disabled_gpus": [],
         "allow_cpu_inference": False,
     },
+    "concurrency": {
+        "cpu_workers": 4,
+        "gpu_preferred": True,
+        "ram_reserve_mb": 512,
+    },
     "prefly": {
         "batch_size": 64,
     },

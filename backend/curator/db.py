@@ -388,23 +388,96 @@ CREATE TABLE IF NOT EXISTS retention_audit_log (
 
 MIGRATIONS = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5]
 
+SCHEMA_V6 = """
+CREATE INDEX IF NOT EXISTS ix_assets_status_id ON assets(status, id DESC);
+CREATE INDEX IF NOT EXISTS ix_assets_status_media_dims ON assets(status, media_type, width, height);
+CREATE INDEX IF NOT EXISTS ix_origins_asset_id ON asset_origins(asset_id, id);
+"""
+
+SCHEMA_V7 = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    resource_class TEXT NOT NULL,      -- io | cpu | gpu | external
+    status TEXT NOT NULL,              -- queued | running | completed | failed | cancelled | interrupted
+    priority INTEGER NOT NULL DEFAULT 50,
+    source TEXT NOT NULL DEFAULT 'ui', -- ui | rest | mcp | cli | system
+    actor TEXT NOT NULL DEFAULT 'user',
+    idempotency_key TEXT,
+    progress REAL NOT NULL DEFAULT 0.0,
+    stage TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    result_json TEXT,
+    error TEXT,
+    pid INTEGER,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_tasks_status_class ON tasks(status, resource_class, priority, created_at);
+CREATE INDEX IF NOT EXISTS ix_tasks_idem ON tasks(idempotency_key, status);
+
+CREATE TABLE IF NOT EXISTS gpu_leases (
+    lease_id TEXT PRIMARY KEY,
+    device TEXT NOT NULL DEFAULT 'cuda:0',
+    owner_task_id TEXT,
+    owner_kind TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'ui',
+    pid INTEGER NOT NULL,
+    vram_mb INTEGER NOT NULL DEFAULT 0,
+    exclusive INTEGER NOT NULL DEFAULT 0,
+    priority INTEGER NOT NULL DEFAULT 50,
+    status TEXT NOT NULL DEFAULT 'active', -- active | released | expired
+    acquired_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    released_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_gpu_leases_active ON gpu_leases(device, status, expires_at);
+"""
+
+MIGRATIONS.append(SCHEMA_V6)
+MIGRATIONS.append(SCHEMA_V7)
+
 
 class Database:
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.RLock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._journal_mode = self._probe_journal_mode()
         self.migrate()
+
+    def _probe_journal_mode(self) -> str:
+        conn = sqlite3.connect(self.path, timeout=2, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return "WAL"
+        except sqlite3.OperationalError:
+            return "DELETE"
+        finally:
+            conn.close()
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.path, timeout=60, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
+            try:
+                conn.execute(f"PRAGMA journal_mode={self._journal_mode}")
+            except sqlite3.OperationalError:
+                if self._journal_mode == "WAL":
+                    self._journal_mode = "DELETE"
+                    conn.execute("PRAGMA journal_mode=DELETE")
+                else:
+                    raise
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=60000")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-32000")
             yield conn
             conn.commit()
         except Exception:

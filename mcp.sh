@@ -3,5 +3,6 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source scripts/env.sh
-curator_activate
+curator_activate >&2
+export CURATOR_SKIP_TOOL_UPDATE="${CURATOR_SKIP_TOOL_UPDATE:-1}"
 exec python -m curator mcp "$@"

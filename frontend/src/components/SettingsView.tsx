@@ -13,20 +13,27 @@ export const SettingsView: React.FC = () => {
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updatingPkg, setUpdatingPkg] = useState<string | null>(null);
   const [libPath, setLibPath] = useState("");
+  const [concCfg, setConcCfg] = useState<any | null>(null);
+  const [cpuWorkers, setCpuWorkers] = useState<number>(4);
   const [savedFlag, setSavedFlag] = useState(false);
 
   const loadAll = async () => {
-    const [h, tl, w, s] = await Promise.all([
+    const [h, tl, w, s, cc] = await Promise.all([
       api("/api/hardware"),
       api("/api/tools"),
       api("/api/workspace"),
       api("/api/settings"),
+      api("/api/concurrency/config").catch(() => null),
     ]);
     setHw(h);
     setTools(tl);
     setWs(w);
     setSettings(s);
     setLibPath(s?.paths?.library || w?.library || "");
+    if (cc) {
+      setConcCfg(cc);
+      setCpuWorkers(Number(cc.cpu_workers || 4));
+    }
   };
 
   useEffect(() => {
@@ -187,6 +194,56 @@ export const SettingsView: React.FC = () => {
           <div className="muted" style={{ marginBottom: 8 }}>
             <strong>{t("sys_fallback_order")}:</strong> {(hw.plan?.backend_order || []).join(" → ") || t("sys_only_collect")}
           </div>
+
+          {concCfg && (
+            <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+              <div style={{ fontWeight: 600, marginBottom: 8 }}>Control Plane &amp; Concurrency</div>
+              <div className="row" style={{ gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+                <div className="field" style={{ width: 150, marginBottom: 0 }}>
+                  <label>CPU Workers (min 1)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={64}
+                    value={cpuWorkers}
+                    onChange={(e) => setCpuWorkers(Math.max(1, Number(e.target.value) || 1))}
+                  />
+                </div>
+                <button
+                  className="primary"
+                  onClick={async () => {
+                    const updated = await api("/api/concurrency/config", {
+                      method: "PATCH",
+                      body: JSON.stringify({ cpu_workers: Math.max(1, cpuWorkers) }),
+                    });
+                    setConcCfg(updated);
+                    setSavedFlag(true);
+                    setTimeout(() => setSavedFlag(false), 1800);
+                  }}
+                >
+                  Save CPU Workers
+                </button>
+                <label className="row" style={{ cursor: "pointer", fontSize: 12.5, marginBottom: 6 }}>
+                  <input
+                    type="checkbox"
+                    style={{ width: "auto" }}
+                    checked={Boolean(concCfg.gpu_preferred)}
+                    onChange={async (e) => {
+                      const updated = await api("/api/concurrency/config", {
+                        method: "PATCH",
+                        body: JSON.stringify({ gpu_preferred: e.target.checked }),
+                      });
+                      setConcCfg(updated);
+                    }}
+                  />
+                  Prefer GPU when compatible &amp; available
+                </label>
+                <span className="muted" style={{ fontSize: 12, marginBottom: 6 }}>
+                  Internal threads/worker: <strong>{concCfg.effective_internal_threads}</strong> · RAM reserve: <strong>{concCfg.ram_reserve_mb} MB</strong>
+                </span>
+              </div>
+            </div>
+          )}
 
           {(hw.plan?.warnings || []).map((w: string, i: number) => (
             <div key={i} className="alert-bar warning" style={{ marginTop: 8, fontSize: 12.5 }}>{w}</div>

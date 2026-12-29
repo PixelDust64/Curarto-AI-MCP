@@ -306,13 +306,13 @@ export const ModelsEnvView: React.FC = () => {
               )}
               {env.id === "fsr_upscaler" && (
                 <div className="row" style={{ marginTop: 10, gap: 8, flexWrap: "wrap" }}>
-                  <button className="primary" onClick={installFsrCli} disabled={installingFsr}>
-                    {installingFsr
-                      ? "Downloading FidelityFX_CLI.exe..."
-                      : env.exe_exists
-                      ? "↻ Re-download FidelityFX_CLI.exe (v1.0.3)"
-                      : "⬇ Download & Install FidelityFX_CLI.exe (v1.0.3)"}
-                  </button>
+                  {!env.exe_exists && (
+                    <button className="primary" onClick={installFsrCli} disabled={installingFsr}>
+                      {installingFsr
+                        ? "Downloading FidelityFX_CLI.exe..."
+                        : "⬇ Download & Install FidelityFX_CLI.exe (v1.0.3)"}
+                    </button>
+                  )}
                   {env.download_url && (
                     <a
                       href={env.download_url}

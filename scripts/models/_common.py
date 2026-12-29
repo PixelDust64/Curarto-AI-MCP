@@ -8,7 +8,25 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-MODELS_DIR = ROOT / "workspace" / "models"
+
+
+def _resolve_workspace_dir() -> Path:
+    env_ws = os.environ.get("CURATOR_WORKSPACE", "").strip()
+    if env_ws:
+        return Path(env_ws).expanduser()
+    dotenv = ROOT / ".env"
+    if dotenv.is_file():
+        for raw_line in dotenv.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if line.startswith("CURATOR_WORKSPACE="):
+                val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                if val:
+                    return Path(val).expanduser()
+    return ROOT / "workspace"
+
+
+WORKSPACE_DIR = _resolve_workspace_dir()
+MODELS_DIR = WORKSPACE_DIR / "models"
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".avif"}
 
 # Avoid noisy matplotlib cache warnings in restricted environments

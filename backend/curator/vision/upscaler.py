@@ -16,6 +16,7 @@ from typing import Any
 
 from PIL import Image, ImageEnhance
 
+from ..concurrency import InterprocessFileLock
 from ..config import ROOT
 from ..workspace import Workspace
 
@@ -23,39 +24,119 @@ FSR_REPO_REL = Path("tools") / "sd-webui-fsr-integration-for-neo"
 FSR_EXE_REL = FSR_REPO_REL / "FidelityFX-CLI" / "FidelityFX_CLI.exe"
 FSR_CLI_URL = "https://github.com/GPUOpen-Effects/FidelityFX-CLI/releases/download/v1.0.3/FidelityFX-CLI-v1.0.3.zip"
 FSR_CLI_SHA256 = "d280f245730c6d163c0e072a881ed4933b32e67b9de5494650119afa9649ea11"
+_FSR_PROBE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 def install_fsr_cli(ws: Workspace, *, url: str = FSR_CLI_URL) -> dict[str, Any]:
-    """Download and extract official FidelityFX-CLI v1.0.3 (`FidelityFX_CLI.exe`) into workspace/tools."""
+    """Transactionally download and extract FidelityFX-CLI v1.0.3 (`FidelityFX_CLI.exe`) into workspace/tools."""
     import hashlib
+    import uuid
     import zipfile
     import httpx
 
     base = ws.p(*FSR_REPO_REL.parts)
     cli_dir = base / "FidelityFX-CLI"
-    zip_path = base / "FidelityFX-CLI.zip"
+    lock_path = ws.p("state", "locks", "fsr_install.lock")
     base.mkdir(parents=True, exist_ok=True)
 
-    with httpx.Client(follow_redirects=True, timeout=60.0) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        zip_path.write_bytes(resp.content)
+    with InterprocessFileLock(lock_path, timeout=90.0):
+        stage_id = uuid.uuid4().hex[:8]
+        tmp_zip = base / f".FidelityFX-CLI.{stage_id}.zip.tmp"
+        stage_dir = base / f".FidelityFX-CLI.{stage_id}.stage"
+        backup_dir = base / f".FidelityFX-CLI.{stage_id}.bak"
+        try:
+            with httpx.Client(follow_redirects=True, timeout=60.0) as client:
+                resp = client.get(url)
+                resp.raise_for_status()
+                tmp_zip.write_bytes(resp.content)
 
-    sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-    if url == FSR_CLI_URL and sha != FSR_CLI_SHA256:
-        zip_path.unlink(missing_ok=True)
-        raise ValueError(f"Checksum mismatch for FidelityFX-CLI.zip: {sha}")
+            sha = hashlib.sha256(tmp_zip.read_bytes()).hexdigest()
+            if url == FSR_CLI_URL and sha != FSR_CLI_SHA256:
+                raise ValueError(f"Checksum mismatch for FidelityFX-CLI.zip: {sha}")
 
-    cli_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(cli_dir)
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                for member in zf.namelist():
+                    # Guard against Zip Slip path traversal
+                    dest = (stage_dir / member).resolve()
+                    dest.relative_to(stage_dir.resolve())
+                zf.extractall(stage_dir)
 
-    rt = detect_fsr_runtime(ws)
+            if not (stage_dir / "FidelityFX_CLI.exe").is_file():
+                raise ValueError("Extracted archive does not contain FidelityFX_CLI.exe")
+
+            # Transactional directory swap
+            if cli_dir.exists():
+                cli_dir.rename(backup_dir)
+            try:
+                stage_dir.rename(cli_dir)
+            except Exception:
+                if backup_dir.exists() and not cli_dir.exists():
+                    backup_dir.rename(cli_dir)
+                raise
+            finally:
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+
+            _FSR_PROBE_CACHE.clear()
+        finally:
+            tmp_zip.unlink(missing_ok=True)
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+    rt = detect_fsr_runtime(ws, probe=True)
     return {"ok": rt["exe_exists"], "sha256": sha, **rt}
 
 
-def detect_fsr_runtime(ws: Workspace) -> dict[str, Any]:
-    """Check availability of `FidelityFX_CLI.exe` and `wine` (required on Linux)."""
+def probe_fsr_wine_runtime(ws: Workspace, exe_path: Path, wine_bin: str, *, timeout: float = 12.0) -> dict[str, Any]:
+    """Run a fast real check of `FidelityFX_CLI.exe` under Wine (cached for 5 minutes)."""
+    cache_key = f"{exe_path}|{wine_bin}"
+    cached = _FSR_PROBE_CACHE.get(cache_key)
+    if cached and (time.monotonic() - cached[0]) < 300.0:
+        return dict(cached[1])
+
+    lock_path = ws.p("state", "locks", "wineprefix.lock")
+    wprefix = ws.p("tools", "wineprefix")
+    wprefix.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.setdefault("WINEPREFIX", str(wprefix))
+    env.setdefault("WINEDEBUG", "-all")
+
+    result: dict[str, Any]
+    try:
+        with InterprocessFileLock(lock_path, timeout=min(15.0, timeout)):
+            proc = subprocess.run(
+                [wine_bin, str(exe_path), "-help"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=env,
+            )
+        combined = f"{proc.stdout}\n{proc.stderr}".strip()
+        lower = combined.lower()
+        # FidelityFX_CLI prints usage text even on non-zero exit for -help; D3D11/nodrv errors indicate broken headless Wine
+        headless_err = any(
+            tok in lower
+            for tok in ("d3d11createdevice", "nodrv_createwindow", "display", "without-x", "err:module")
+        )
+        ok = (not headless_err) and ("fidelityfx" in lower or "scale" in lower or proc.returncode == 0)
+        result = {
+            "runtime_verified": ok,
+            "fallback_recommended": not ok,
+            "diagnostic": "" if ok else (combined[-240:] or f"Wine probe exited with code {proc.returncode}"),
+        }
+    except Exception as exc:
+        result = {
+            "runtime_verified": False,
+            "fallback_recommended": True,
+            "diagnostic": str(exc)[:240],
+        }
+    _FSR_PROBE_CACHE[cache_key] = (time.monotonic(), result)
+    return dict(result)
+
+
+def detect_fsr_runtime(ws: Workspace, *, probe: bool = False) -> dict[str, Any]:
+    """Check availability (and optionally real Wine execution) of `FidelityFX_CLI.exe`."""
     exe_path = ws.p(*FSR_EXE_REL.parts)
     if not exe_path.is_file():
         alt = ROOT / "workspace" / FSR_EXE_REL
@@ -65,6 +146,14 @@ def detect_fsr_runtime(ws: Workspace) -> dict[str, Any]:
     wine_bin = shutil.which("wine") or shutil.which("wine64")
     is_windows = os.name == "nt"
     runtime_ready = exe_path.is_file() and (is_windows or bool(wine_bin))
+    probe_meta: dict[str, Any] = {
+        "runtime_verified": True if (is_windows and runtime_ready) else None,
+        "fallback_recommended": False,
+        "diagnostic": "",
+    }
+    if probe and runtime_ready and not is_windows and wine_bin:
+        probe_meta = probe_fsr_wine_runtime(ws, exe_path, wine_bin)
+
     return {
         "engine": "fsr-1.0",
         "exe_path": str(exe_path),
@@ -73,6 +162,7 @@ def detect_fsr_runtime(ws: Workspace) -> dict[str, Any]:
         "wine_path": wine_bin or "",
         "wine_installed": bool(wine_bin) if not is_windows else True,
         "ready": runtime_ready,
+        **probe_meta,
     }
 
 
@@ -161,6 +251,7 @@ class UpscalerService:
         color_boost: bool = False,
         output_dir: Path | None = None,
         timeout: int = 120,
+        fallback_to_cpu: bool = True,
     ) -> dict[str, Any]:
         """Run non-destructive upscaling into `output_dir` (defaults to `workspace/sandbox/upscaled/`)."""
         if engine not in ("fsr-1.0", "fsr", "fsr-color", "fsr-cas-cpu", "lanczos", "bicubic"):
@@ -223,57 +314,103 @@ class UpscalerService:
             }
 
         rt = detect_fsr_runtime(self.ws)
-        if not rt["exe_exists"]:
-            raise FileNotFoundError(
-                f"FidelityFX_CLI.exe not found at {rt['exe_path']}. "
-                "Ensure sd-webui-fsr-integration-for-neo and FidelityFX-CLI v1.0.3 are installed."
+        if not rt["exe_exists"] or (rt["wine_required"] and not rt["wine_installed"]):
+            reason = (
+                f"FidelityFX_CLI.exe not found at {rt['exe_path']}"
+                if not rt["exe_exists"]
+                else "Wine not found in PATH"
             )
-        if rt["wine_required"] and not rt["wine_installed"]:
+            if fallback_to_cpu:
+                fb = self.upscale_image(
+                    src,
+                    engine="fsr-cas-cpu",
+                    scale=scale,
+                    resize_x=resize_x,
+                    resize_y=resize_y,
+                    sharpness=sharpness,
+                    color_boost=color_boost,
+                    output_dir=out_base,
+                    timeout=timeout,
+                    fallback_to_cpu=False,
+                )
+                fb["fallback_used"] = True
+                fb["requested_engine"] = "fsr-1.0"
+                fb["fallback_reason"] = reason
+                return fb
+            if not rt["exe_exists"]:
+                raise FileNotFoundError(
+                    f"FidelityFX_CLI.exe not found at {rt['exe_path']}. "
+                    "Ensure sd-webui-fsr-integration-for-neo and FidelityFX-CLI v1.0.3 are installed."
+                )
             raise RuntimeError(
                 "Wine is required to run FidelityFX_CLI.exe on Linux, but 'wine' was not found in PATH. "
                 "Install Wine on Rocky Linux or use engine='fsr-cas-cpu'."
             )
 
-        with tempfile.TemporaryDirectory() as td:
-            td_path = Path(td)
-            tmp_in = td_path / "in.png"
-            tmp_out = td_path / "out.png"
-            with Image.open(src) as im:
-                orig_w, orig_h = im.size
-                im.convert("RGB").save(tmp_in, format="PNG")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                tmp_in = td_path / "in.png"
+                tmp_out = td_path / "out.png"
+                with Image.open(src) as im:
+                    orig_w, orig_h = im.size
+                    im.convert("RGB").save(tmp_in, format="PNG")
 
-            sharp = max(0.0, min(1.0, float(sharpness)))
-            if resize_x and resize_y:
-                scale_args = ["-Scale", str(int(resize_x)), str(int(resize_y))]
-            else:
-                sc = float(scale or 2.0)
-                scale_args = ["-Scale", f"{sc:g}x", f"{sc:g}x"]
+                sharp = max(0.0, min(1.0, float(sharpness)))
+                if resize_x and resize_y:
+                    scale_args = ["-Scale", str(int(resize_x)), str(int(resize_y))]
+                else:
+                    sc = float(scale or 2.0)
+                    scale_args = ["-Scale", f"{sc:g}x", f"{sc:g}x"]
 
-            cmd = [rt["exe_path"], *scale_args, "-Mode", "CAS", "-Sharpness", f"{sharp:.2f}", str(tmp_in), str(tmp_out)]
-            env = os.environ.copy()
-            if rt["wine_required"]:
-                cmd = [rt["wine_path"], *cmd]
-                if not env.get("WINEPREFIX"):
-                    wprefix = self.ws.p("tools", "wineprefix")
-                    wprefix.mkdir(parents=True, exist_ok=True)
-                    env["WINEPREFIX"] = str(wprefix)
-                env.setdefault("WINEDEBUG", "-all")
+                cmd = [rt["exe_path"], *scale_args, "-Mode", "CAS", "-Sharpness", f"{sharp:.2f}", str(tmp_in), str(tmp_out)]
+                env = os.environ.copy()
+                if rt["wine_required"]:
+                    cmd = [rt["wine_path"], *cmd]
+                    if not env.get("WINEPREFIX"):
+                        wprefix = self.ws.p("tools", "wineprefix")
+                        wprefix.mkdir(parents=True, exist_ok=True)
+                        env["WINEPREFIX"] = str(wprefix)
+                    env.setdefault("WINEDEBUG", "-all")
+                    lock_path = self.ws.p("state", "locks", "wineprefix.lock")
+                    with InterprocessFileLock(lock_path, timeout=min(60.0, float(timeout))):
+                        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+                else:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
 
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
-            if proc.returncode != 0 or not tmp_out.is_file():
-                err = (proc.stderr or proc.stdout or "FidelityFX_CLI failed").strip()[-400:]
-                raise RuntimeError(f"FSR execution failed (code={proc.returncode}): {err}")
+                if proc.returncode != 0 or not tmp_out.is_file():
+                    err = (proc.stderr or proc.stdout or "FidelityFX_CLI failed").strip()[-400:]
+                    raise RuntimeError(f"FSR execution failed (code={proc.returncode}): {err}")
 
-            with Image.open(tmp_out) as up_im:
-                final_img = up_im.convert("RGB")
-                final_img.load()
+                with Image.open(tmp_out) as up_im:
+                    final_img = up_im.convert("RGB")
+                    final_img.load()
 
-            if color_boost:
-                final_img = ImageEnhance.Color(final_img).enhance(1.05)
-                final_img = ImageEnhance.Contrast(final_img).enhance(1.02)
+                if color_boost:
+                    final_img = ImageEnhance.Color(final_img).enhance(1.05)
+                    final_img = ImageEnhance.Contrast(final_img).enhance(1.02)
 
-            new_w, new_h = final_img.size
-            final_img.save(out_file, format="PNG")
+                new_w, new_h = final_img.size
+                final_img.save(out_file, format="PNG")
+        except Exception as exc:
+            if fallback_to_cpu:
+                fb = self.upscale_image(
+                    src,
+                    engine="fsr-cas-cpu",
+                    scale=scale,
+                    resize_x=resize_x,
+                    resize_y=resize_y,
+                    sharpness=sharpness,
+                    color_boost=color_boost,
+                    output_dir=out_base,
+                    timeout=timeout,
+                    fallback_to_cpu=False,
+                )
+                fb["fallback_used"] = True
+                fb["requested_engine"] = "fsr-1.0"
+                fb["fallback_reason"] = str(exc)[:300]
+                return fb
+            raise
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return {

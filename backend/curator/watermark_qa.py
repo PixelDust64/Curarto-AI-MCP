@@ -29,6 +29,10 @@ class WatermarkQAManager:
         self._lock = threading.Lock()
         self._yolo = None
         self._lama_sess = None
+        self._lama_gpu_model = None
+        self._lama_device = "cpu"
+        self._lama_backend = "none"
+        self._lama_fallback_reason = ""
         self._apply_state: dict[str, Any] = {
             "status": "idle",
             "processed": 0,
@@ -39,6 +43,8 @@ class WatermarkQAManager:
             "errors": 0,
             "output_mode": "derived_folder",
             "output_root": "",
+            "lama_backend": "none",
+            "lama_fallback_reason": "",
             "started_at": None,
             "finished_at": None,
             "error": None,
@@ -52,13 +58,59 @@ class WatermarkQAManager:
                 if not yolo_path.exists():
                     raise FileNotFoundError(f"Watermark detector not found: {yolo_path}")
                 self._yolo = YOLO(str(yolo_path))
-            if self._lama_sess is None:
-                import onnxruntime as ort
-                lama_path = self.ws.p("models", "inpainting", "lama", "inpainting_lama_2025jan.onnx")
-                if not lama_path.exists():
-                    raise FileNotFoundError(f"LaMa model not found: {lama_path}")
-                self._lama_sess = ort.InferenceSession(str(lama_path), providers=["CPUExecutionProvider"])
-        return self._yolo, self._lama_sess
+            if self._lama_gpu_model is None and self._lama_sess is None:
+                import torch
+
+                ts_path = self.ws.p("models", "inpainting", "lama", "big-lama.pt")
+                if torch.cuda.is_available() and ts_path.is_file():
+                    try:
+                        self._lama_gpu_model = torch.jit.load(str(ts_path), map_location="cuda").eval()
+                        self._lama_device = "cuda"
+                        self._lama_backend = "cuda_torchscript"
+                        self._lama_fallback_reason = ""
+                    except Exception as exc:
+                        self._lama_gpu_model = None
+                        self._lama_fallback_reason = f"big-lama.pt CUDA load failed: {exc}"
+                elif not torch.cuda.is_available():
+                    self._lama_fallback_reason = "CUDA unavailable; using CPU ONNX fallback"
+                else:
+                    self._lama_fallback_reason = f"big-lama.pt not found at {ts_path}; using CPU ONNX fallback"
+
+                if self._lama_gpu_model is None:
+                    import onnxruntime as ort
+                    lama_path = self.ws.p("models", "inpainting", "lama", "inpainting_lama_2025jan.onnx")
+                    if not lama_path.exists():
+                        raise FileNotFoundError(f"LaMa model not found: {lama_path}")
+                    self._lama_sess = ort.InferenceSession(str(lama_path), providers=["CPUExecutionProvider"])
+                    self._lama_device = "cpu"
+                    self._lama_backend = "cpu_onnx"
+            self._apply_state["lama_backend"] = self._lama_backend
+            self._apply_state["lama_fallback_reason"] = self._lama_fallback_reason
+        return self._yolo, (self._lama_gpu_model or self._lama_sess)
+
+    def _run_lama_patch(self, inp_img, inp_msk):
+        if self._lama_gpu_model is not None:
+            import numpy as np
+            import torch
+
+            with torch.inference_mode():
+                t_img = torch.from_numpy(np.ascontiguousarray(inp_img)).to(self._lama_device)
+                t_msk = torch.from_numpy(np.ascontiguousarray(inp_msk)).to(self._lama_device)
+                out_t = self._lama_gpu_model(t_img, t_msk)[0]
+                out_np = out_t.detach().float().cpu().numpy()
+                if float(out_np.max()) <= 1.5:
+                    out_np = out_np * 255.0
+                return out_np
+        return self._lama_sess.run(None, {"image": inp_img, "mask": inp_msk})[0][0]
+
+    @staticmethod
+    def _write_image(path: Path, img) -> None:
+        import cv2
+
+        if path.suffix.lower() == ".png":
+            cv2.imwrite(str(path), img, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        else:
+            cv2.imwrite(str(path), img)
 
     def list_previews(self) -> dict[str, Any]:
         if not self.manifest_file.exists():
@@ -146,7 +198,7 @@ class WatermarkQAManager:
                 inp_msk = cv2.resize(patch_msk, (512, 512), interpolation=cv2.INTER_NEAREST)
                 inp_msk = (inp_msk > 0).astype(np.float32)[None, None, ...]
 
-                out = sess.run(None, {"image": inp_img, "mask": inp_msk})[0][0]
+                out = self._run_lama_patch(inp_img, inp_msk)
                 out_rgb = np.clip(np.transpose(out, (1, 2, 0)), 0, 255).astype(np.uint8)
                 out_bgr = cv2.resize(out_rgb[:, :, ::-1], (pw, ph), interpolation=cv2.INTER_CUBIC)
 
@@ -232,9 +284,9 @@ class WatermarkQAManager:
             boxes_name = f"{tag}_boxes.png"
             clean_name = f"{tag}_cleaned.png"
 
-            cv2.imwrite(str(self.qa_dir / orig_name), proc["img_bgr"])
-            cv2.imwrite(str(self.qa_dir / boxes_name), proc["vis"])
-            cv2.imwrite(str(self.qa_dir / clean_name), proc["clean"])
+            self._write_image(self.qa_dir / orig_name, proc["img_bgr"])
+            self._write_image(self.qa_dir / boxes_name, proc["vis"])
+            self._write_image(self.qa_dir / clean_name, proc["clean"])
 
             results.append({
                 "key": tag,
@@ -249,7 +301,13 @@ class WatermarkQAManager:
                 "cleaned_url": f"/api/watermark/file/{clean_name}",
             })
 
-        payload = {"items": results, "conf": conf, "pad": pad}
+        payload = {
+            "items": results,
+            "conf": conf,
+            "pad": pad,
+            "lama_backend": self._lama_backend,
+            "lama_fallback_reason": self._lama_fallback_reason,
+        }
         self.manifest_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         return payload
 
@@ -368,7 +426,7 @@ class WatermarkQAManager:
                             dest = out_root / rel
                             dest.parent.mkdir(parents=True, exist_ok=True)
 
-                        cv2.imwrite(str(dest), proc["clean"])
+                        self._write_image(dest, proc["clean"])
                         # Copy matching .txt caption sidecar if derived
                         txt = src.with_suffix(".txt")
                         if dest != src and txt.is_file():
@@ -402,9 +460,9 @@ class WatermarkQAManager:
                 orig_name = f"{tag}_orig.png"
                 boxes_name = f"{tag}_boxes.png"
                 clean_name = f"{tag}_cleaned.png"
-                cv2.imwrite(str(self.qa_dir / orig_name), p["img_bgr"])
-                cv2.imwrite(str(self.qa_dir / boxes_name), p["vis"])
-                cv2.imwrite(str(self.qa_dir / clean_name), p["clean"])
+                self._write_image(self.qa_dir / orig_name, p["img_bgr"])
+                self._write_image(self.qa_dir / boxes_name, p["vis"])
+                self._write_image(self.qa_dir / clean_name, p["clean"])
                 results.append({
                     "key": tag,
                     "asset_id": None,

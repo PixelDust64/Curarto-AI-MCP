@@ -15,8 +15,9 @@ from ..workspace import Workspace
 
 
 class ResidentVisionPool:
-    def __init__(self, ws: Workspace):
+    def __init__(self, ws: Workspace, concurrency: Any = None):
         self.ws = ws
+        self.concurrency = concurrency
         self._lock = threading.Lock()
         self._prefly_bundle: dict[str, Any] | None = None
 
@@ -54,6 +55,34 @@ class ResidentVisionPool:
         from PIL import Image, ImageOps
 
         dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+        lease_cm = (
+            self.concurrency.gpu.lease(
+                owner_kind="vram_pool_domain_classifier",
+                vram_mb=3072,
+                device=dev if dev.startswith("cuda") else "cuda:0",
+                priority=20,
+                source="system",
+                ttl_sec=120.0,
+                timeout_sec=60.0,
+            )
+            if (self.concurrency is not None and dev.startswith("cuda"))
+            else None
+        )
+        if lease_cm is not None:
+            lease_cm.__enter__()
+        try:
+            return self._infer_domain_classifier_inner(image_path, dev)
+        finally:
+            if lease_cm is not None:
+                lease_cm.__exit__(None, None, None)
+
+    def _infer_domain_classifier_inner(self, image_path: Path, dev: str) -> dict[str, Any]:
+        import numpy as np
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        from PIL import Image, ImageOps
+
         with self._lock:
             if self._prefly_bundle is None or self._prefly_bundle.get("device") != dev:
                 mdir = self._resolve_prefly_dir()

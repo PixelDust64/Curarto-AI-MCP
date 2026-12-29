@@ -64,3 +64,8 @@ linkhoarder_*.csv
 *.swp
 *.swo
 *~
+
+# Local experiments, benchmarks & scratch notes
+experiments/
+DEV_HANDOFF.md
+to_test.md

@@ -155,14 +155,53 @@ CALLABLE_MODELS: list[dict[str, Any]] = [
         "output_type": "vlm_response",
         "description": "Configured external/local VLM provider (LM Studio / BeaverAI / OpenAI-compatible).",
     },
+    {
+        "id": "random-forest-classifier",
+        "script": "scripts/models/classical_rf.py",
+        "weights_rel": "models/classification/random-forest/model.joblib",
+        "category": "classification",
+        "output_type": "ranked_categories",
+        "description": "CPU Random Forest classifier (scikit-learn) over visual & geometry features.",
+    },
+    {
+        "id": "knn-embedding-classifier",
+        "script": "scripts/models/classical_knn.py",
+        "weights_rel": "models/classification/knn/model.joblib",
+        "category": "classification",
+        "output_type": "ranked_categories",
+        "description": "CPU K-Nearest Neighbors classifier (scikit-learn) over visual & geometry features.",
+    },
+    {
+        "id": "isolation-forest-anomaly",
+        "script": "scripts/models/classical_iforest.py",
+        "weights_rel": "models/classification/isolation-forest/model.joblib",
+        "category": "classification",
+        "output_type": "anomaly_scores",
+        "description": "Unsupervised Isolation Forest outlier/anomaly detector (scikit-learn CPU).",
+    },
+    {
+        "id": "phash-perceptual-hash",
+        "script": "scripts/models/phash_hasher.py",
+        "weights_rel": "",
+        "category": "embeddings_ocr",
+        "output_type": "perceptual_hashes",
+        "description": "64-bit perceptual hashing (pHash/dHash) & near-duplicate clustering (CPU).",
+    },
 ]
 
 
 class VisionModelRunner:
-    def __init__(self, ws: Workspace, db: Database, providers: ExternalProviderManager):
+    def __init__(
+        self,
+        ws: Workspace,
+        db: Database,
+        providers: ExternalProviderManager,
+        concurrency: Any = None,
+    ):
         self.ws = ws
         self.db = db
         self.providers = providers
+        self.concurrency = concurrency
         self._by_id = {m["id"]: m for m in CALLABLE_MODELS}
 
     def list_models(self) -> list[dict[str, Any]]:
@@ -243,7 +282,31 @@ class VisionModelRunner:
 
         t0 = time.perf_counter()
         env = {**os.environ, "MPLCONFIGDIR": "/tmp/matplotlib-curator", "YOLO_CONFIG_DIR": "/tmp/ultralytics-curator"}
-        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, env=env, timeout=timeout)
+        uses_gpu = (device != "cpu") and (
+            model_id
+            not in (
+                "rapidocr",
+                "mediapipe-landmarks",
+                "fsr-upscale",
+                "random-forest-classifier",
+                "knn-embedding-classifier",
+                "isolation-forest-anomaly",
+                "phash-perceptual-hash",
+            )
+        )
+        if self.concurrency is not None and uses_gpu:
+            with self.concurrency.gpu.lease(
+                owner_kind=f"model:{model_id}",
+                vram_mb=3072,
+                device=device if device.startswith("cuda") else "cuda:0",
+                priority=30,
+                source="api",
+                ttl_sec=max(60.0, float(timeout)),
+                timeout_sec=min(60.0, float(timeout)),
+            ):
+                proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, env=env, timeout=timeout)
+        else:
+            proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, env=env, timeout=timeout)
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
         if proc.returncode != 0:

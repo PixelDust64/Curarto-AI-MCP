@@ -50,14 +50,14 @@ CORE_PACKAGES = [
     "imageio-ffmpeg>=0.5",
     "pyarrow>=16.0",
     "pandas>=2.2",
-    "pytest>=8.0",
 ]
 
 SCRAPER_PACKAGES = [
     "gallery-dl",
     "yt-dlp",
-    "selenium>=4.20",
 ]
+
+OPTIONAL_BROWSER = ["selenium>=4.20"]
 
 MODEL_PACKAGES = [
     "transformers>=4.57",
@@ -229,7 +229,7 @@ def inspect_environment() -> dict[str, Any]:
     """Fast non-destructive status report of all dependency stacks (used by startup & UI)."""
     nvidia = has_nvidia_gpu()
     core_mods = ["fastapi", "uvicorn", "pydantic", "PIL", "numpy", "cv2", "pyarrow", "pandas", "imageio"]
-    scrapers_mods = ["gallery_dl", "yt_dlp", "selenium"]
+    scrapers_mods = ["gallery_dl", "yt_dlp"]
     models_mods = ["transformers", "huggingface_hub", "accelerate", "timm", "safetensors", "open_clip", "faiss", "imagehash"]
     vision_mods = ["ultralytics", "pycocotools", "segment_anything", "spandrel"]
 
@@ -391,7 +391,7 @@ def install_all(*, include_mcp: bool = True) -> dict[str, Any]:
     pip_install(CORE_PACKAGES)
     pip_install(["-e", str(ROOT)], extra_args=["--no-deps"])
 
-    log("Step 2/7: Scrapers (gallery-dl, yt-dlp, selenium) + Geckodriver...")
+    log("Step 2/7: Scrapers (gallery-dl, yt-dlp) + Geckodriver...")
     pip_install(SCRAPER_PACKAGES)
     ensure_geckodriver()
 
@@ -425,6 +425,14 @@ def install_all(*, include_mcp: bool = True) -> dict[str, Any]:
 def ensure_ready() -> dict[str, Any]:
     """Called automatically by run.sh on startup: installs missing stacks if environment is incomplete."""
     repair_database()
+    if STAMP_FILE.exists():
+        try:
+            data = json.loads(STAMP_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("report", {}).get("ready"):
+                return {"ready": True, "cached": True}
+        except Exception:
+            pass
+    log("Verifying environment readiness...")
     report = inspect_environment()
     if report["ready"]:
         return report

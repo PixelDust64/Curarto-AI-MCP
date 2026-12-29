@@ -57,12 +57,15 @@ def test_pillow_webp_and_opencv_pipeline() -> None:
 def test_scrapers_and_browser_dependencies() -> None:
     import gallery_dl
     from gallery_dl import extractor
-    import selenium
     import yt_dlp
 
     assert getattr(gallery_dl, "__version__", None)
     assert getattr(yt_dlp.version, "__version__", None)
-    assert getattr(selenium, "__version__", None)
+
+    if importlib.util.find_spec("selenium") is not None:
+        import selenium
+
+        assert getattr(selenium, "__version__", None)
 
     ex = extractor.find("https://x.com/example_artist/status/1234567890")
     assert ex is not None and ex.category == "twitter"

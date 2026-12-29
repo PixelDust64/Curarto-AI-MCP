@@ -334,6 +334,10 @@ def test_target_resolution_768_upscale_meme_and_selective_retention(tmp_path: Pa
 def test_fsr_upscaler_environment_and_endpoint(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("CURATOR_SKIP_TOOL_UPDATE", "1")
     ws = tmp_path / "ws"
+    # Seed a stub FidelityFX_CLI.exe in the isolated test workspace (external binary is not bundled in git)
+    fsr_exe = ws / "tools" / "sd-webui-fsr-integration-for-neo" / "FidelityFX-CLI" / "FidelityFX_CLI.exe"
+    fsr_exe.parent.mkdir(parents=True, exist_ok=True)
+    fsr_exe.write_bytes(b"MZ" + b"\x00" * 4096)
     app = create_app(ws)
 
     with TestClient(app) as client:

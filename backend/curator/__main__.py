@@ -144,6 +144,14 @@ def _cmd_collect(args: argparse.Namespace) -> int:
 
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
+    import logging
+    import os
+
+    os.environ.setdefault("CURATOR_SKIP_TOOL_UPDATE", "1")
+    if args.transport == "stdio":
+        # Keep stdout strictly reserved for JSON-RPC frames over stdio.
+        logging.basicConfig(stream=sys.stderr, level=logging.WARNING, force=True)
+
     from .mcp_server import build_mcp_server
 
     ws_path = Path(args.workspace).resolve() if args.workspace else None

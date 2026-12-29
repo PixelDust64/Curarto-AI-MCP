@@ -2,6 +2,21 @@
 # Fonte comum: source scripts/env.sh
 # Ativa o ambiente do curator: conda (env "curator") ou .venv criado com uv.
 CURATOR_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -f "$CURATOR_ROOT/.env" ]; then
+  set -a
+  # shellcheck source=/dev/null
+  source "$CURATOR_ROOT/.env"
+  set +a
+fi
+if [ -z "${CURATOR_DB_PATH:-}" ] && command -v stat >/dev/null 2>&1; then
+  _fs_type="$(stat -f -c %T "${CURATOR_WORKSPACE:-$CURATOR_ROOT}" 2>/dev/null || true)"
+  case "$_fs_type" in
+    cifs|smb2|smbfs)
+      export CURATOR_DB_PATH="${XDG_DATA_HOME:-$HOME/.local/share}/curator_clean/db"
+      mkdir -p "$CURATOR_DB_PATH"
+      ;;
+  esac
+fi
 CURATOR_ENV_NAME="${CURATOR_ENV_NAME:-curator}"
 CURATOR_ENV_BACKEND="${CURATOR_ENV_BACKEND:-auto}"   # auto | conda | uv
 

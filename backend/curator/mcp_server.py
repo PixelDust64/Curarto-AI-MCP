@@ -15,22 +15,77 @@ Usage:
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastmcp import FastMCP
 
 from . import __version__, hardware
 from .analytics import compute_coverage
 from .collect.classifier import classify_many, extract_raw_urls
+from .concurrency import PRIORITY_INTERACTIVE
 from .dedup import find_duplicates_3level
+
+
+class _ControlPlaneProxy:
+    """Thin HTTP client delegating MCP calls to the live local Curator Control Plane when available."""
+
+    def __init__(self, workspace_root: Path):
+        self.workspace_root = workspace_root.resolve()
+        self.base_url = (os.environ.get("CURATOR_API_URL") or "").strip().rstrip("/")
+        if not self.base_url:
+            port = os.environ.get("CURATOR_PORT", "7870")
+            self.base_url = f"http://127.0.0.1:{port}"
+        self._checked_at = 0.0
+        self._available = False
+
+    def is_available(self) -> bool:
+        if os.environ.get("CURATOR_MCP_STANDALONE") == "1":
+            return False
+        now = time.monotonic()
+        if (now - self._checked_at) < 5.0:
+            return self._available
+        self._checked_at = now
+        try:
+            with httpx.Client(timeout=0.75) as client:
+                r = client.get(f"{self.base_url}/api/concurrency/status")
+            if r.status_code == 200:
+                data = r.json()
+                ws = Path(str(data.get("workspace") or "")).resolve()
+                self._available = ws == self.workspace_root
+                return self._available
+        except Exception:
+            pass
+        self._available = False
+        return False
+
+    def request(self, method: str, path: str, *, json_body: dict[str, Any] | None = None, params: dict[str, Any] | None = None, timeout: float = 120.0) -> dict[str, Any] | None:
+        if not self.is_available():
+            return None
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.request(
+                    method,
+                    f"{self.base_url}{path}",
+                    json=json_body,
+                    params=params,
+                    headers={"X-Curator-Source": "mcp"},
+                )
+            if resp.status_code < 400:
+                return resp.json()
+        except Exception:
+            self._available = False
+        return None
 
 
 def build_mcp_server(workspace_path: Path | None = None) -> FastMCP:
     from .app import Container
 
     ctx = Container(workspace_path)
+    proxy = _ControlPlaneProxy(ctx.ws.root)
     mcp = FastMCP(
         name="CuratorAI",
         instructions=(
@@ -502,17 +557,98 @@ def build_mcp_server(workspace_path: Path | None = None) -> FastMCP:
         sharpness: float = 1.0,
         color_boost: bool = False,
     ) -> dict[str, Any]:
-        """Upscale an image non-destructively using a configured upscaler engine (`fsr-1.0`: AMD FidelityFX CAS via Wine)."""
-        target = ctx.model_runner.resolve_target_path(asset_id=asset_id, path=path or None)
-        return ctx.upscaler.upscale_image(
-            target,
-            engine=engine,
-            scale=scale,
-            resize_x=resize_x,
-            resize_y=resize_y,
-            sharpness=sharpness,
-            color_boost=color_boost,
+        """Upscale an image non-destructively using a configured upscaler engine (`fsr-1.0` with automatic `fsr-cas-cpu` fallback)."""
+        proxied = proxy.request(
+            "POST",
+            "/api/upscale",
+            json_body={
+                "asset_id": asset_id,
+                "path": path or None,
+                "engine": engine,
+                "scale": scale,
+                "resize_x": resize_x,
+                "resize_y": resize_y,
+                "sharpness": sharpness,
+                "color_boost": color_boost,
+            },
+            timeout=135.0,
         )
+        if proxied is not None:
+            return proxied
+        target = ctx.model_runner.resolve_target_path(asset_id=asset_id, path=path or None)
+        rc = "external" if engine == "fsr-1.0" else "cpu"
+        _, res = ctx.concurrency.run_sync(
+            kind="upscale_image",
+            resource_class=rc,
+            fn=lambda _tc: ctx.upscaler.upscale_image(
+                target,
+                engine=engine,
+                scale=scale,
+                resize_x=resize_x,
+                resize_y=resize_y,
+                sharpness=sharpness,
+                color_boost=color_boost,
+            ),
+            priority=PRIORITY_INTERACTIVE,
+            source="mcp",
+            payload={"engine": engine, "target": str(target)},
+            timeout=130.0,
+        )
+        return res
+
+    @mcp.tool()
+    def curator_concurrency_status() -> dict[str, Any]:
+        """Inspect unified Control Plane queues (`io`, `cpu`, `gpu`, `external`), active tasks, and GPU/VRAM leases."""
+        proxied = proxy.request("GET", "/api/concurrency/status", timeout=10.0)
+        if proxied is not None:
+            return {**proxied, "mode": "control_plane_proxy"}
+        return {**ctx.concurrency.status(), "mode": "standalone"}
+
+    @mcp.tool()
+    def curator_task_control(
+        action: str = "list",
+        task_id: str = "",
+        status: str = "",
+        resource_class: str = "",
+        limit: int = 30,
+    ) -> dict[str, Any]:
+        """List, inspect, or cancel Control Plane tasks (`action`: 'list' | 'get' | 'cancel')."""
+        if action == "list":
+            proxied = proxy.request(
+                "GET",
+                "/api/tasks",
+                params={k: v for k, v in {"status": status, "resource_class": resource_class, "limit": limit}.items() if v},
+                timeout=10.0,
+            )
+            if proxied is not None:
+                return proxied
+            items = ctx.concurrency.list_tasks(
+                status=status or None,
+                resource_class=resource_class or None,
+                limit=limit,
+            )
+            return {"total": len(items), "items": items}
+        if action == "get":
+            if not task_id:
+                raise ValueError("task_id is required for action='get'")
+            proxied = proxy.request("GET", f"/api/tasks/{task_id}", timeout=10.0)
+            if proxied is not None:
+                return proxied
+            t = ctx.concurrency.get_task(task_id)
+            if not t:
+                raise ValueError(f"Task {task_id} not found")
+            return {"task": t}
+        if action == "cancel":
+            if not task_id:
+                raise ValueError("task_id is required for action='cancel'")
+            proxied = proxy.request("POST", f"/api/tasks/{task_id}/cancel", timeout=10.0)
+            if proxied is not None:
+                return proxied
+            t = ctx.concurrency.cancel(task_id)
+            if not t:
+                raise ValueError(f"Task {task_id} not found")
+            return {"task": t}
+        raise ValueError("Invalid action. Use 'list', 'get', or 'cancel'.")
 
     @mcp.tool()
     def curator_metagroup(

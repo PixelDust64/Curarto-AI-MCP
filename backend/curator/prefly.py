@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .concurrency import PRIORITY_BATCH, atomic_write_json
 from .db import Database, jdump, jload, now_iso
 from .events import EventBus
 from .workspace import Workspace
@@ -45,11 +46,13 @@ class _PreFlyCancelled(Exception):
 
 
 class PreFlyManager:
-    def __init__(self, ws: Workspace, db: Database, bus: EventBus, settings: Any = None):
+    def __init__(self, ws: Workspace, db: Database, bus: EventBus, settings: Any = None, concurrency: Any = None):
         self.ws = ws
         self.db = db
         self.bus = bus
         self.settings = settings
+        self.concurrency = concurrency
+        self._active_task_id: str | None = None
         self.models_dir = ws.p("models", "classification", "prefly")
         self.results_file = ws.p("state", "prefly_results.json")
         self.quarantine_root = ws.p("sandbox", "prefly_by_category")
@@ -124,8 +127,7 @@ class PreFlyManager:
         return data if isinstance(data, dict) else {"models": [], "items": [], "finished_at": None}
 
     def _write_results_file(self, data: dict[str, Any]) -> None:
-        self.results_file.parent.mkdir(parents=True, exist_ok=True)
-        self.results_file.write_text(jdump(data), encoding="utf-8")
+        atomic_write_json(self.results_file, data)
 
     def get_results(
         self,
@@ -230,6 +232,19 @@ class PreFlyManager:
         return self.status()
 
     def _run_worker(self, chosen: list[str], platform: str | None, author: str | None, batch_size: int = 64) -> None:
+        task_id: str | None = None
+        if self.concurrency is not None:
+            tinfo, _ = self.concurrency.register_external_task(
+                kind="prefly_scan",
+                resource_class="gpu",
+                source="ui",
+                priority=PRIORITY_BATCH,
+                idempotency_key=f"prefly_scan:{platform or '*'}:{author or '*'}",
+                payload={"models": chosen, "platform": platform, "author": author, "batch_size": batch_size},
+                stage=f"Loading Library images (batch_size={batch_size})...",
+            )
+            task_id = tinfo.get("id")
+            self._active_task_id = task_id
         try:
             wheres = ["a.status = 'active'", "a.media_type = 'image'"]
             params: list[Any] = []
@@ -277,7 +292,26 @@ class PreFlyManager:
                 with self._lock:
                     self._state["stage"] = f"Running {mid} ({m_idx + 1}/{len(chosen)}, bs={batch_size})..."
                 self.bus.publish("prefly", self.status())
-                classes_m, probs_m, mode_m, thr_m = self._infer_model(mid, paths, m_idx, len(chosen), batch_size)
+                if self.concurrency is not None and task_id:
+                    self.concurrency.update_task_progress(
+                        task_id,
+                        progress=round(m_idx / max(1, len(chosen)), 3),
+                        stage=f"Running {mid} ({m_idx + 1}/{len(chosen)}, bs={batch_size})...",
+                    )
+                if self.concurrency is not None:
+                    with self.concurrency.gpu.lease(
+                        owner_kind=f"prefly:{mid}",
+                        vram_mb=4096,
+                        device="cuda:0",
+                        priority=PRIORITY_BATCH,
+                        source="ui",
+                        owner_task_id=task_id,
+                        ttl_sec=600.0,
+                        timeout_sec=120.0,
+                    ):
+                        classes_m, probs_m, mode_m, thr_m = self._infer_model(mid, paths, m_idx, len(chosen), batch_size)
+                else:
+                    classes_m, probs_m, mode_m, thr_m = self._infer_model(mid, paths, m_idx, len(chosen), batch_size)
                 classes_ref = classes_m
                 mode_ref = mode_m
                 thresholds_ref = thr_m
@@ -377,18 +411,31 @@ class PreFlyManager:
                 self._state["finished_at"] = finished
                 self._state["stage"] = "Completed"
             self.bus.publish("prefly", self.status())
+            if self.concurrency is not None and task_id:
+                self.concurrency.finish_external_task(
+                    task_id,
+                    status="completed",
+                    result={"total": total, "models": chosen},
+                    stage="Completed",
+                )
         except _PreFlyCancelled:
             with self._lock:
                 self._state["status"] = "cancelled"
                 self._state["finished_at"] = now_iso()
                 self._state["stage"] = "Stopped by user"
             self.bus.publish("prefly", self.status())
+            if self.concurrency is not None and task_id:
+                self.concurrency.finish_external_task(task_id, status="cancelled", stage="Stopped by user")
         except Exception as exc:
             with self._lock:
                 self._state["status"] = "error"
                 self._state["error"] = str(exc)[:400]
                 self._state["stage"] = "Error"
             self.bus.publish("prefly", self.status())
+            if self.concurrency is not None and task_id:
+                self.concurrency.finish_external_task(task_id, status="failed", error=str(exc)[:400], stage="Error")
+        finally:
+            self._active_task_id = None
 
     def _infer_model(self, model_id: str, paths: list[Path], m_idx: int, total_models: int, batch_size: int = 64) -> tuple[list[str], Any, str, list[float]]:
         import numpy as np
@@ -434,30 +481,37 @@ class PreFlyManager:
             backbone = backbone.to(device).eval()
             encode_fn = backbone
 
+        from concurrent.futures import ThreadPoolExecutor
+
         embs = []
         bs = max(8, min(512, int(batch_size or 64)))
         n_total = len(paths)
-        try:
-            for i in range(0, n_total, bs):
-                if self._cancel_event.is_set():
-                    raise _PreFlyCancelled()
-                batch = []
-                for p in paths[i : i + bs]:
-                    try:
-                        with Image.open(p) as im:
-                            batch.append(transform(ImageOps.exif_transpose(im).convert("RGB")))
-                    except Exception:
-                        batch.append(transform(Image.new("RGB", (384, 384), (0, 0, 0))))
-                x = torch.stack(batch).to(device)
-                with torch.no_grad(), torch.amp.autocast(device_type=device, dtype=torch.float16, enabled=(device == "cuda")):
-                    e = encode_fn(x)
-                    e = e / e.norm(dim=-1, keepdim=True)
-                embs.append(e.float().cpu().numpy())
+        amp_dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
 
-                done_overall = int(((m_idx * n_total) + min(n_total, i + bs)) / total_models)
-                with self._lock:
-                    self._state["processed"] = done_overall
-                self.bus.publish("prefly", {"status": "running", "processed": done_overall, "total": n_total})
+        def _load_one(p: Path):
+            try:
+                with Image.open(p) as im:
+                    return transform(ImageOps.exif_transpose(im).convert("RGB"))
+            except Exception:
+                return transform(Image.new("RGB", (384, 384), (0, 0, 0)))
+
+        try:
+            with ThreadPoolExecutor(max_workers=4) as decode_pool:
+                for i in range(0, n_total, bs):
+                    if self._cancel_event.is_set():
+                        raise _PreFlyCancelled()
+                    chunk = paths[i : i + bs]
+                    batch = list(decode_pool.map(_load_one, chunk))
+                    x = torch.stack(batch).to(device, non_blocking=(device == "cuda"))
+                    with torch.no_grad(), torch.amp.autocast(device_type=device, dtype=amp_dtype, enabled=(device == "cuda")):
+                        e = encode_fn(x)
+                        e = e / e.norm(dim=-1, keepdim=True)
+                    embs.append(e.float().cpu().numpy())
+
+                    done_overall = int(((m_idx * n_total) + min(n_total, i + bs)) / total_models)
+                    with self._lock:
+                        self._state["processed"] = done_overall
+                    self.bus.publish("prefly", {"status": "running", "processed": done_overall, "total": n_total})
         finally:
             del backbone
             if device == "cuda":

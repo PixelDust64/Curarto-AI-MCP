@@ -64,11 +64,11 @@ def test_agent_manifest_and_callable_models_endpoints(tmp_path: Path, monkeypatc
         }
         assert expected_caps.issubset(cap_ids)
 
-        # GET /api/models/callable lists all 16 callable models
+        # GET /api/models/callable lists all 20 callable models (16 vision + 4 classical ML)
         cal = client.get("/api/models/callable")
         assert cal.status_code == 200
         cdata = cal.json()
-        assert cdata["total"] == 16
+        assert cdata["total"] == 20
         model_ids = {m["id"] for m in cdata["models"]}
         assert {
             "domain-classifier",
@@ -87,13 +87,17 @@ def test_agent_manifest_and_callable_models_endpoints(tmp_path: Path, monkeypatc
             "dinov2-embeddings",
             "rapidocr",
             "vlm-provider",
+            "random-forest-classifier",
+            "knn-embedding-classifier",
+            "isolation-forest-anomaly",
+            "phash-perceptual-hash",
         } == model_ids
         assert all(m["script_exists"] for m in cdata["models"])
 
         # POST /api/models/selftest (mode=check verifies --help + weights on subset of models)
         st = client.post(
             "/api/models/selftest",
-            json={"mode": "check", "model_ids": ["rapidocr", "mediapipe-landmarks", "vlm-provider"]},
+            json={"mode": "check", "model_ids": ["domain-classifier", "phash-perceptual-hash", "vlm-provider"]},
         )
         assert st.status_code == 200
         st_body = st.json()
@@ -148,7 +152,7 @@ def test_headless_cli_model_list_and_selftest_check(tmp_path: Path, monkeypatch)
     )
     assert proc_list.returncode == 0
     listed = json.loads(proc_list.stdout)
-    assert len(listed["models"]) == 16
+    assert len(listed["models"]) == 20
 
     proc_st = subprocess.run(
         [
@@ -159,8 +163,8 @@ def test_headless_cli_model_list_and_selftest_check(tmp_path: Path, monkeypatch)
             "--mode",
             "check",
             "--models",
-            "rapidocr",
-            "yolo-v11-bbox",
+            "domain-classifier",
+            "phash-perceptual-hash",
             "--workspace",
             str(ws),
         ],
@@ -230,7 +234,7 @@ def test_curator_mcp_server_tools_and_resources(tmp_path: Path, monkeypatch):
             manifest_text = manifest_res[0].text if hasattr(manifest_res[0], "text") else str(manifest_res[0])
             manifest_obj = json.loads(manifest_text)
             assert manifest_obj["name"] == "CuratorAI"
-            assert len(manifest_obj["callable_models"]) == 16
+            assert len(manifest_obj["callable_models"]) == 20
 
             # Call tools over MCP protocol
             st_call = await client.call_tool("curator_system_status", {})
@@ -259,7 +263,7 @@ def test_curator_mcp_server_tools_and_resources(tmp_path: Path, monkeypatch):
             i_data = json.loads(i_txt)
             assert i_data["asset"]["id"] == aid
 
-            self_call = await client.call_tool("curator_selftest", {"mode": "check", "model_ids": ["rapidocr"]})
+            self_call = await client.call_tool("curator_selftest", {"mode": "check", "model_ids": ["domain-classifier"]})
             sf_txt = self_call.content[0].text if hasattr(self_call, "content") else self_call[0].text
             sf_data = json.loads(sf_txt)
             assert sf_data["ok"] is True

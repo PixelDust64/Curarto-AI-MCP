@@ -8,19 +8,6 @@ Por padrão, a interface abre em **Inglês (`EN`)** para atender ao público ger
 
 ---
 
-## ⚠️ Aviso Legal e Risco de Banimento (Cookies & Tokens de Sessão)
-
-> **LEIA COM ATENÇÃO ANTES DE CONTINUAR:**
->
-> 1. **Risco de Restrição ou Banimento de Conta:** O uso de contas pessoais, cookies de sessão (`auth_token`, `ct0`, `sessionid`, `PHPSESSID`, etc.), leitura de cookies do navegador ou tokens para web scraping automatizado pode violar os Termos de Serviço de diversas plataformas (como X/Twitter, Instagram, Pixiv, Reddit, entre outras). Mesmo com intervalos aleatórios (*jitter*) e baixa concorrência, **essas plataformas podem aplicar bloqueios temporários, checkpoints de segurança, shadowban ou banimento permanente na conta utilizada**.
-> 2. **Proteja sua Conta Principal:** **Nunca utilize uma conta pessoal principal ou insubstituível** para tarefas de scraping automatizado. O usuário deve estar plenamente ciente desse risco antes de prosseguir.
-> 3. **Sem Contorno de CAPTCHAs:** O `curator` **jamais** tenta resolver ou burlar CAPTCHAs ou desafios anti-bot. Se uma plataforma exigir verificação humana, ela é pausada automaticamente na fila e um alerta é exibido para que você decida como proceder no próprio navegador.
-> 4. **Uso Responsável:** Respeite os direitos dos artistas, solicitações de remoção (*opt-out*), remoção de dados pessoais sensíveis (PII) e políticas de cada fonte.
-
-Na primeira abertura do sistema, um **Modal de Ciência de Risco** exige confirmação explícita antes do uso, podendo ser reaberto a qualquer momento pelo botão **⚠ Aviso de Risco** no cabeçalho.
-
----
-
 ## Instalação e Execução Rápida (Linux)
 
 ```bash
@@ -59,3 +46,17 @@ Na primeira abertura do sistema, um **Modal de Ciência de Risco** exige confirm
    - Atualiza `gallery-dl` e `yt-dlp` em segundo plano a cada inicialização (configurável em `Hardware, Scrapers & Workspace`, nos canais PyPI `stable` ou Codeberg `nightly`).
 5. **Divisão do Workspace (`workspace/`):**
    - Pastas separadas para `sandbox/<job_id>/`, `captures/<job_id>/`, `secrets/cookies/`, `archives/`, `annotations/`, `state/`, `subsets/` e `library/raw/`, permitindo deixar o banco SQLite no disco `ext4` e apontar `library` para outro disco maior (ex.: `/mnt/Linux`).
+
+---
+
+## ⚠️ Aviso Legal, Licenças de Terceiros e Risco de Banimento
+
+> **LEIA COM ATENÇÃO ANTES DE CONTINUAR:**
+>
+> 1. **Risco de Restrição ou Banimento de Conta:** O uso de contas pessoais, cookies de sessão (`auth_token`, `ct0`, `sessionid`, `PHPSESSID`, etc.), leitura de cookies do navegador ou tokens para web scraping automatizado pode violar os Termos de Serviço de diversas plataformas (como X/Twitter, Instagram, Pixiv, Reddit, entre outras). Mesmo com intervalos aleatórios (*jitter*) e baixa concorrência, **essas plataformas podem aplicar bloqueios temporários, checkpoints de segurança, shadowban ou banimento permanente na conta utilizada**.
+> 2. **Proteja sua Conta Principal:** **Nunca utilize uma conta pessoal principal ou insubstituível** para tarefas de scraping automatizado. O usuário deve estar plenamente ciente desse risco antes de prosseguir.
+> 3. **Sem Contorno de CAPTCHAs:** O `curator` **jamais** tenta resolver ou burlar CAPTCHAs ou desafios anti-bot. Se uma plataforma exigir verificação humana, ela é pausada automaticamente na fila e um alerta é exibido para que você decida como proceder no próprio navegador.
+> 4. **Uso Responsável:** Respeite os direitos dos artistas, solicitações de remoção (*opt-out*), remoção de dados pessoais sensíveis (PII) e políticas de cada fonte.
+> 5. **Bibliotecas, Modelos e Crawlers de Terceiros:** Como a ferramenta reúne bibliotecas, modelos de IA/visão e crawlers externos, nem todos os elementos importáveis ou baixáveis são compatíveis com a mesma licença do `curator` (MIT). Alguns modelos, pesos ou ferramentas não acompanham o repositório e precisam ser baixados separadamente na aba **Models & Environments** (após verificar suas respectivas licenças).
+
+Na primeira abertura do sistema, um **Modal de Ciência de Risco** exige confirmação explícita antes do uso, podendo ser reaberto a qualquer momento pelo botão **⚠ Aviso de Risco** no cabeçalho.
