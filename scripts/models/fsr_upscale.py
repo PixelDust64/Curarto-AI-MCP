@@ -12,7 +12,13 @@ sys.path.insert(0, str(ROOT / "backend"))
 
 
 def main() -> int:
-    ap = base_parser("Upscale image(s) using AMD FidelityFX Super Resolution 1.0 (CAS)")
+    ap = base_parser("Upscale image(s) using Vulkan+libplacebo FSR, AMD CAS CPU, or FSR 1.0 CLI")
+    ap.add_argument(
+        "--engine",
+        default="auto",
+        choices=["auto", "fsr-vulkan-placebo", "fsr-cas-cpu", "fsr-1.0", "lanczos", "bicubic"],
+        help="Upscaler engine (default: auto -> fsr-vulkan-placebo if available, else fsr-cas-cpu)",
+    )
     ap.add_argument("--scale", type=float, default=2.0, help="Scale factor (2, 3, 4)")
     ap.add_argument("--resize-x", type=int, default=None, help="Explicit target width")
     ap.add_argument("--resize-y", type=int, default=None, help="Explicit target height")
@@ -38,6 +44,7 @@ def main() -> int:
     for img_path in images:
         res = svc.upscale_image(
             img_path,
+            engine=args.engine,
             scale=args.scale,
             resize_x=args.resize_x,
             resize_y=args.resize_y,

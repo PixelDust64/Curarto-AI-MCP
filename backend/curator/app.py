@@ -408,7 +408,7 @@ class MetagroupRuleSaveBody(BaseModel):
 class SandboxUpscalePreviewBody(BaseModel):
     asset_id: int
     target: int = 768
-    engine: str = "fsr-cas-cpu"  # fsr-cas-cpu | fsr-1.0 | lanczos | bicubic
+    engine: str = "fsr-cas-cpu"  # auto | fsr-vulkan-placebo | fsr-cas-cpu | fsr-1.0 | lanczos | bicubic
     sharpness: float = 0.85
     color_boost: bool = False
 
@@ -2301,7 +2301,7 @@ def create_app(workspace_path: Path | None = None) -> FastAPI:
     @app.post("/api/upscale", tags=["agent", "upscale"])
     def upscale_run(body: UpscaleBody, request: Request) -> dict[str, Any]:
         source = request.headers.get("x-curator-source", "ui")
-        rc = "external" if body.engine == "fsr-1.0" else "cpu"
+        rc = "external" if body.engine in ("fsr-1.0", "fsr-vulkan-placebo") else "cpu"
         try:
             target = ctx.model_runner.resolve_target_path(asset_id=body.asset_id, path=body.path)
             out_dir = Path(body.output_dir).expanduser() if body.output_dir else None
@@ -2457,7 +2457,7 @@ def create_app(workspace_path: Path | None = None) -> FastAPI:
             new_w = int(round(w * scale))
 
         out_dir = ctx.ws.p("sandbox", "upscale_qa")
-        rc = "external" if body.engine == "fsr-1.0" else "cpu"
+        rc = "external" if body.engine in ("fsr-1.0", "fsr-vulkan-placebo") else "cpu"
         try:
             _, res = ctx.concurrency.run_sync(
                 kind="sandbox_upscale_preview",

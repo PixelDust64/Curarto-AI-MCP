@@ -175,7 +175,12 @@ export const SandboxView: React.FC = () => {
             <select value={engine} onChange={(e) => setEngine(e.target.value)}>
               {(data?.engines || []).map((eng: any) => (
                 <option key={eng.id} value={eng.id}>
-                  {eng.name} {eng.ready ? "" : "(needs Wine/D3D11)"}
+                  {eng.name}{" "}
+                  {eng.ready
+                    ? ""
+                    : eng.id === "fsr-vulkan-placebo"
+                    ? "(auto-fallback: fsr-cas-cpu)"
+                    : "(needs Wine/D3D11)"}
                 </option>
               ))}
             </select>

@@ -392,10 +392,10 @@ def main(argv: list[str] | None = None) -> int:
     p_sc.add_argument("--workspace", default="")
     p_sc.set_defaults(func=_cmd_smart_crop)
 
-    p_up = sub.add_parser("upscale", help="Upscale an image using configured upscaler (e.g. fsr-1.0)")
+    p_up = sub.add_parser("upscale", help="Upscale an image (auto | fsr-vulkan-placebo | fsr-cas-cpu | fsr-1.0)")
     p_up.add_argument("--path", default="")
     p_up.add_argument("--asset-id", type=int, default=None)
-    p_up.add_argument("--engine", default="fsr-1.0")
+    p_up.add_argument("--engine", default="auto")
     p_up.add_argument("--scale", type=float, default=2.0)
     p_up.add_argument("--resize-x", type=int, default=None)
     p_up.add_argument("--resize-y", type=int, default=None)

@@ -550,14 +550,14 @@ def build_mcp_server(workspace_path: Path | None = None) -> FastMCP:
     def curator_upscale_image(
         asset_id: int | None = None,
         path: str = "",
-        engine: str = "fsr-1.0",
+        engine: str = "auto",
         scale: float | None = 2.0,
         resize_x: int | None = None,
         resize_y: int | None = None,
         sharpness: float = 1.0,
         color_boost: bool = False,
     ) -> dict[str, Any]:
-        """Upscale an image non-destructively using a configured upscaler engine (`fsr-1.0` with automatic `fsr-cas-cpu` fallback)."""
+        """Upscale an image non-destructively (`auto` prefers `fsr-vulkan-placebo` on GPU, falling back to `fsr-cas-cpu`; also supports `fsr-1.0`, `lanczos`, `bicubic`)."""
         proxied = proxy.request(
             "POST",
             "/api/upscale",
@@ -576,7 +576,7 @@ def build_mcp_server(workspace_path: Path | None = None) -> FastMCP:
         if proxied is not None:
             return proxied
         target = ctx.model_runner.resolve_target_path(asset_id=asset_id, path=path or None)
-        rc = "external" if engine == "fsr-1.0" else "cpu"
+        rc = "external" if engine in ("fsr-1.0", "fsr-vulkan-placebo") else "cpu"
         _, res = ctx.concurrency.run_sync(
             kind="upscale_image",
             resource_class=rc,

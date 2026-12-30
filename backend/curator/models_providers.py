@@ -504,9 +504,32 @@ def detect_environments(ws: Workspace, optional_tools_cfg: dict[str, Any] | None
         "default_dir": str(wfd_dir),
     })
 
-    # Optional Upscaler: AMD FidelityFX Super Resolution 1.0 (requires Wine on Linux)
-    from .vision.upscaler import detect_fsr_runtime
+    # Cross-vendor GPU Upscaler: Vulkan + libplacebo (NVIDIA / AMD / Intel / headless-safe)
+    from .vision.upscaler import detect_fsr_runtime, detect_vulkan_placebo_runtime
 
+    vk_rt = detect_vulkan_placebo_runtime(ws)
+    sel_dev = vk_rt.get("selected_device")
+    if vk_rt["ready"] and sel_dev:
+        shader_tag = "FSR.glsl active" if vk_rt.get("shader_exists") else "ewa_lanczossharp + CAS"
+        vk_details = f"Vulkan {sel_dev.get('api_version')} · {sel_dev.get('name')} ({sel_dev.get('type')}) · {shader_tag}"
+    else:
+        gpu_hint = f" · GPU: {sel_dev['name']}" if sel_dev else ""
+        vk_details = f"{vk_rt.get('diagnostic') or 'Not configured'}{gpu_hint} (auto-fallback: fsr-cas-cpu)"
+    envs.append({
+        "id": "fsr_vulkan_placebo",
+        "name": "Vulkan + libplacebo FSR Upscaler (Cross-Vendor GPU)",
+        "group": "optional_tools",
+        "installed": vk_rt["ready"],
+        "version": sel_dev.get("api_version") if sel_dev else None,
+        "details": vk_details,
+        "optional": True,
+        "vulkan_device": sel_dev,
+        "ffmpeg_installed": vk_rt["ffmpeg_installed"],
+        "libplacebo_filter": vk_rt["libplacebo_filter"],
+        "shader_exists": vk_rt["shader_exists"],
+    })
+
+    # Optional Upscaler: AMD FidelityFX Super Resolution 1.0 (requires Wine on Linux)
     fsr_rt = detect_fsr_runtime(ws)
     if fsr_rt["ready"]:
         fsr_details = f"FidelityFX_CLI.exe ready · Wine: {fsr_rt['wine_path'] or 'native Windows'}"
